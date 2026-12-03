@@ -30,7 +30,7 @@
 ### 动态页分栏浏览
 
 <div align="center">
-  <img src="docs/screenshots/dynamic_split.jpg" width="680" alt="动态页视频与图文分栏展示" /><br />
+  <img src="docs/screenshots/dynamic_split.jpg" width="820" alt="动态页视频与图文分栏展示" /><br />
   <sub>动态页横屏将视频动态（左）与图文、转发动态（右）分开展示</sub>
 </div>
 
