@@ -16,15 +16,15 @@
 
 截图采集自 iPad Pro 10.5（iOS 10.3.3）实机。
 
-### 首页与四边可停靠 Dock
+### 首页、主题切换与四边可停靠 Dock
 
-| 深色模式 · 底侧居中展开 Dock | 浅色模式 · 右侧居中收缩胶囊 |
+| 浅色模式 · 底侧居中展开 Dock | 深色模式示例（支持手动或按日出日落自动切换） |
 | :---: | :---: |
-| <img src="docs/screenshots/home_dark.jpg" width="440" alt="首页深色界面 · 底侧居中展开 Dock" /> | <img src="docs/screenshots/home_light.jpg" width="440" alt="首页浅色界面 · 右侧居中收缩胶囊" /> |
+| <img src="docs/screenshots/home_light.jpg" width="440" alt="首页浅色界面 · 底侧居中展开 Dock" /> | <img src="docs/screenshots/home_dark.jpg" width="440" alt="首页深色界面 · 支持深色模式切换" /> |
 
 <div align="center">
-  <img src="docs/screenshots/dock_positions.jpg" width="880" alt="Dock 上下左右四边停靠与视觉引导图" /><br />
-  <sub>四边停靠示意图（上 / 下 / 左 / 右）：长按拖拽可停靠屏幕四边及各边三档位置，轻扫切换展开与收缩胶囊</sub>
+  <img src="docs/screenshots/dock_positions.jpg" width="880" alt="Dock 上下左右四边居中收缩胶囊与视觉引导图" /><br />
+  <sub>四边停靠示意图（上 / 下 / 左 / 右 · 居中收缩胶囊）：长按拖拽可停靠屏幕四边及各边三档位置，轻扫切换展开与收缩胶囊</sub>
 </div>
 
 ### 动态页分栏浏览
