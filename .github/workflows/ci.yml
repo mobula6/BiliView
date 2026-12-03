@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  checks:
+    name: Design Guardrails, PII Audit & Rust Core Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Design & iOS 10 API guardrails
+        run: python3 tools/check_design.py
+
+      - name: Check build and release script syntax
+        run: |
+          bash -n tools/build.sh
+          bash -n tools/package_github_release.sh
+
+      - name: Ensure no synchronous NSLog in ios/
+        run: |
+          if grep -rn "NSLog(" ios/; then
+            echo "Error: synchronous NSLog( calls are forbidden in ios/."
+            exit 1
+          fi
+
+      - name: Reject internal files & directories
+        run: |
+          for p in docs/design_references AGENTS.md HANDOFF.md PROJECT_STATUS.md PRODUCT.md docs/DESIGN_AUDIT_STAGE1.md; do
+            if [ -e "$p" ]; then
+              echo "Error: internal artifact '$p' must never be committed to the repository."
+              exit 1
+            fi
+          done
+
+      - name: Credential, local-path & UDID leak check
+        run: |
+          if grep -rnE "/[U]sers/|/[v]ar/mobile/Containers/|[S]ESSDATA=[A-Za-z0-9_%-]{24,}|[b]ili_jct=[0-9a-fA-F]{24,}|[D]edeUserID=[0-9]{6,}|0[e]803b7a|(^|[^0-9a-fA-F])[0-9a-fA-F]{40}([^0-9a-fA-F]|$)" \
+            ios/ core/src/ core/include/ tools/ \
+            README.md CHANGELOG.md THIRD_PARTY_NOTICES.md \
+            CONTRIBUTING.md SECURITY.md .github/ docs/; then
+            echo "Error: potential credential token, UDID, or local filesystem path detected."
+            exit 1
+          fi
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'core/Cargo.toml') }}
+
+      - name: Run Rust unit tests
+        run: |
+          cd core
+          cargo test --verbose

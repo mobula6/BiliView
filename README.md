@@ -1,0 +1,84 @@
+<div align="center">
+
+<img src="docs/assets/biliview_logo.png" width="120" height="120" alt="BiliView Logo" />
+
+# BiliView
+
+用 Rust 和 Objective-C / UIKit 编写的第三方 iPad 哔哩哔哩客户端，面向 iOS 10.3.3 及更高版本，不使用 WebView。
+
+[![Release](https://img.shields.io/github/v/release/mobula6/BiliView?style=flat-square&color=FB7299)](https://github.com/mobula6/BiliView/releases)
+[![License](https://img.shields.io/badge/License-MIT-34C759?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/iPadOS%20%2F%20iOS-10.3.3%2B%20(arm64)-007AFF?style=flat-square)](#兼容性)
+
+</div>
+
+## 界面预览
+
+以下截图采集自 iPad Pro 10.5 (iOS 10.3.3) 实机，不包含真实账号凭据；双账号界面使用离线测试数据渲染。
+
+| 首页推荐 (深色，底部 Dock) | 首页推荐 (浅色，右侧收缩胶囊) |
+| :---: | :---: |
+| <img src="docs/screenshots/home_dark.jpg" width="440" alt="首页深色界面" /> | <img src="docs/screenshots/home_light.jpg" width="440" alt="首页浅色界面" /> |
+
+| 视频详情 (双层播控与双遍描边弹幕) | 全屏播放 (居中毛玻璃菜单与评论入口) |
+| :---: | :---: |
+| <img src="docs/screenshots/player_detail.jpg" width="440" alt="视频详情页" /> | <img src="docs/screenshots/player_fullscreen.jpg" width="440" alt="全屏播放器" /> |
+
+| 评论区双账号选号浮窗 | iPad 双账号管理页 |
+| :---: | :---: |
+| <img src="docs/screenshots/dual_account_picker.jpg" width="440" alt="评论选号浮窗" /> | <img src="docs/screenshots/dual_account_manager.jpg" width="440" alt="双账号管理页" /> |
+
+## 功能概览
+
+- 推荐、热门、分区、搜索、关注动态、观看历史、稍后再看与收藏夹浏览，推荐与热门封面支持长按模糊后标记不感兴趣。
+- 单 `AVPlayer` 实例配合本地回环代理实现 DASH 到 Range HLS 流式播放，支持 1080P60 与 H.264 4K50/4K60、分 P、字幕、倍速、后台音频播放及外接键盘快捷键；弹幕使用 60fps `CADisplayLink` 双遍描边渲染。
+- 视频详情右栏、全屏 UP 主空间与动态详情共用同一套面板导航栈。点开 UP 主主页、评论热词或楼中楼回复时主视频继续播放，右侧面板支持全宽右滑退栈。
+- 双账号分身发送：同时在系统 Keychain 保存两个 B 站账号。主账号负责日常浏览、三连、收藏与关注；评论和回复框发送按钮旁可呼出选号浮窗，为单条评论指定发送身份而不改主号、不刷新页面、不断开播放也不清空草稿。长按或点击本人评论更多菜单支持按原作者槽位删评；遇风控或登录失效时保留输入与选号，不会自动切号重试。
+- 四边 12 槽位悬浮玻璃 Dock，支持长按拖拽换边、轻扫收起胶囊与贴边隐藏；内置浅色与深色主题，可定时或按当地日出日落时间自动切换。
+- 应用内支持检查 GitHub Releases 更新（默认仓库 `mobula6/BiliView`），端内诊断日志经 Rust 逐行脱敏后保存和导出。
+
+## 安装
+
+从 [Releases](https://github.com/mobula6/BiliView/releases) 下载最新版本的 `BiliView-<version>-iOS10.3.3.ipa` 与 `SHA256SUMS.txt`，安装前可校验文件完整性：
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+越狱或 TrollStore 环境直接导入 `.ipa` 即可安装；使用 AltStore、Sideloadly 或个人证书重签时，客户端不硬编码特定团队的 `kSecAttrAccessGroup`，覆盖安装可保留现有登录与设置（Bundle ID 为 `com.dsh.bilinative`）。
+
+## 从源码构建
+
+项目不依赖 Xcode 工程文件，本地需准备 macOS Command Line Tools（`clang`、`ldid`、`zip`）、`iPhoneOS10.3.sdk` 与 Rust `aarch64-apple-ios` 工具链：
+
+```sh
+rustup target add aarch64-apple-ios
+
+export IOS10_SDK="/path/to/iPhoneOS10.3.sdk"
+BILI_AUTOMATION=0 tools/build.sh
+```
+
+生成的安装包与校验文件位于 `artifacts/BiliView-<version>-iOS10.3.3.ipa` 和 `artifacts/SHA256SUMS.txt`。基于 Fork 分发时可通过 `BILI_GITHUB_REPO="<owner>/BiliView"` 修改应用内更新检查的仓库地址；对外分发构建请保持 `BILI_AUTOMATION=0` 以编译期关闭测试路径。
+
+本地静态检查、Rust 单测与精简源码归档命令如下：
+
+```sh
+python3 tools/check_design.py
+cd core && cargo test --offline && cd ..
+bash tools/package_github_release.sh
+```
+
+## 兼容性
+
+| 设备与系统 | 状态 | 说明 |
+|---|---|---|
+| iPad Pro 10.5 (`iPad7,3`) / iOS 10.3.3 (`arm64`) | 已实机验证 | 主力开发与测试设备，浏览、播放、弹幕、双账号 UI 路径与打包流程均已实测 |
+| 其他 iOS 10.3.x 至 iPadOS 18+ (`arm64` iPad) | 待社区验证 | 基于 `iPhoneOS10.3.sdk` 公开 API 编译，未在其他机型与高版本系统逐项实测 |
+
+关于模块边界、设计规范以及尚未实网验证的项目边界，请参阅 [架构说明](docs/ARCHITECTURE.md)、[设计规范](docs/DESIGN.md) 和 [已知问题及验证边界](docs/KNOWN_ISSUES.md)。
+
+## 许可与声明
+
+源码基于 [MIT License](LICENSE) 开源，内置图标与图片生成脚本许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+BiliView 是独立开发的第三方学习与研究客户端，与 Bilibili（哔哩哔哩）无任何隶属、授权或合作关系。所有接口请求均在设备本地直接发起，请勿将本项目用于违反平台规则或侵犯版权的场景。
