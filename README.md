@@ -18,13 +18,13 @@
 
 ### 首页与四边可停靠 Dock
 
-| 首页推荐 (深色，底部居中展开 Dock) | 首页推荐 (浅色，右侧居中收缩胶囊) |
+| 深色模式 · 底侧居中展开 Dock | 浅色模式 · 右侧居中收缩胶囊 |
 | :---: | :---: |
-| <img src="docs/screenshots/home_dark.jpg" width="440" alt="首页深色界面" /> | <img src="docs/screenshots/home_light.jpg" width="440" alt="首页浅色界面" /> |
+| <img src="docs/screenshots/home_dark.jpg" width="440" alt="首页深色界面 · 底侧居中展开 Dock" /> | <img src="docs/screenshots/home_light.jpg" width="440" alt="首页浅色界面 · 右侧居中收缩胶囊" /> |
 
 <div align="center">
-  <img src="docs/screenshots/dock_positions.jpg" width="880" alt="Dock 四边停靠与底部左右胶囊位置" /><br />
-  <sub>Dock 支持停靠上、下、左、右四边共 12 个位置（底部可靠左、居中或靠右），轻扫即可收缩为小巧胶囊或贴边隐藏</sub>
+  <img src="docs/screenshots/dock_positions.jpg" width="880" alt="Dock 上下左右四边停靠与视觉引导图" /><br />
+  <sub>四边停靠示意图（上 / 下 / 左 / 右）：长按拖拽可停靠屏幕四边及各边三档位置，轻扫切换展开与收缩胶囊</sub>
 </div>
 
 ### 动态页分栏浏览
