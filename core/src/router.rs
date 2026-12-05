@@ -246,8 +246,10 @@ fn parse_target_inner(trimmed: &str, depth: usize) -> String {
     {
         return format!("{{\"kind\":\"article\",\"id\":{}}}", cvid);
     }
-    if is_bili_scheme && host_lower == "article" {
-        if let Ok(id) = extract_digits(path.trim_start_matches('/')).parse::<i64>() {
+    if is_bili_scheme && (host_lower == "article" || host_lower == "read") {
+        let tail = path.trim_start_matches('/');
+        let tail = tail.strip_prefix("cv").unwrap_or(tail);
+        if let Ok(id) = extract_digits(tail).parse::<i64>() {
             if id > 0 {
                 return format!("{{\"kind\":\"article\",\"id\":{}}}", id);
             }
@@ -309,12 +311,19 @@ fn parse_target_inner(trimmed: &str, depth: usize) -> String {
         }
     }
 
-    // 6. Video (`BV...` or `/av...`)
+    // 6. Video (`BV...`, `/av...`, or `bilibili://video/<aid>`)
     if let Some(bv) = find_bv(&normalized) {
         return format!("{{\"kind\":\"video\",\"bvid\":{},\"aid\":0,\"page\":{}}}", json::quote(&bv), page);
     }
     if let Some(aid) = capture_after_prefix_digits(&normalized, "av")
         .or_else(|| capture_after_prefix_digits(query, "aid="))
+        .or_else(|| {
+            if is_bili_scheme && host_lower == "video" {
+                extract_digits(path.trim_start_matches('/')).parse::<i64>().ok().filter(|&v| v > 0)
+            } else {
+                None
+            }
+        })
     {
         return format!("{{\"kind\":\"video\",\"bvid\":\"\",\"aid\":{},\"page\":{}}}", aid, page);
     }
@@ -362,5 +371,29 @@ mod tests {
 
         let short = json::parse(&parse_target_json("https://b23.tv/abcXYZ")).unwrap();
         assert_eq!(short.str_at("kind"), "short_url");
+    }
+
+    #[test]
+    fn parses_bilibili_app_schemes() {
+        let v_aid = json::parse(&parse_target_json("bilibili://video/170001?p=2")).unwrap();
+        assert_eq!(v_aid.str_at("kind"), "video");
+        assert_eq!(v_aid.i64_at("aid"), 170001);
+        assert_eq!(v_aid.i64_at("page"), 2);
+
+        let v_bv = json::parse(&parse_target_json("bilibili://video/BV1xx411c7mD")).unwrap();
+        assert_eq!(v_bv.str_at("kind"), "video");
+        assert_eq!(v_bv.str_at("bvid"), "BV1xx411c7mD");
+
+        let read_art = json::parse(&parse_target_json("bilibili://read/123456")).unwrap();
+        assert_eq!(read_art.str_at("kind"), "article");
+        assert_eq!(read_art.i64_at("id"), 123456);
+
+        let opus_dyn = json::parse(&parse_target_json("bilibili://opus/9988776655")).unwrap();
+        assert_eq!(opus_dyn.str_at("kind"), "dynamic");
+        assert_eq!(opus_dyn.str_at("dynamic_id"), "9988776655");
+
+        let music = json::parse(&parse_target_json("bilibili://music/detail/554433")).unwrap();
+        assert_eq!(music.str_at("kind"), "audio");
+        assert_eq!(music.i64_at("id"), 554433);
     }
 }

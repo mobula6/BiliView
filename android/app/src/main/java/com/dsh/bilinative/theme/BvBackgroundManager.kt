@@ -5,13 +5,17 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.ColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.view.View
 import android.widget.ImageView
 import androidx.core.graphics.ColorUtils
@@ -20,7 +24,11 @@ import com.dsh.bilinative.core.BiliCore
 import com.dsh.bilinative.theme.BvTheme.ColorRole
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -31,8 +39,8 @@ import kotlin.math.roundToInt
  * - Default mode: [MODE_MIST] (`云雾远山` curated misty ridge preset)
  * - Presets: [MODE_MIST] (`云雾远山`), [MODE_ARCH] (`静谧光影`), [MODE_SOLID] (`纯色默认`), [MODE_CUSTOM] (`相册自选`)
  * - Dim veil slider `[0.45..0.92]` (default `0.72f`, +0.08f on light theme capped at 0.94f)
- * - Soft blur toggle backed by 3-pass Rust `bili_blur_rgba_in_place` (`BiliCore.blurBitmapInPlace`)
- * - EXIF-aware custom image import resized up to 2048px and saved as JPEG 84%
+ * - Soft blur toggle backed by static off-thread 3-pass Rust `bili_blur_rgba_in_place`
+ * - Veil dim & theme are composited on GPU inside [PageBackdropDrawable] with zero decode/blur work on slider drag
  */
 object BvBackgroundManager {
     const val MODE_SOLID = 0
@@ -49,24 +57,43 @@ object BvBackgroundManager {
     private const val KEY_DIM = "BVBackgroundDimLevel"
     private const val KEY_BLUR = "BVBackgroundBlurEnabled"
     private const val CUSTOM_FILE = "bg_custom.jpg"
-    private const val MAX_DIM_PX = 1280
+    private const val MAX_DIM_PX = 1080
+    private const val BLUR_MAX_PX = 320
+    private const val BLUR_RADIUS_PX = 8
     private const val MAX_IMPORT_PX = 2048
-    private const val THUMB_MAX_PX = 320
+    private const val THUMB_MAX_PX = 280
 
     fun interface Listener {
         fun onBackgroundChanged()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            } catch (_: Throwable) {
+            }
+            runnable.run()
+        }, "bv-bg-baker").apply {
+            isDaemon = true
+        }
+    }
     private val listeners = CopyOnWriteArraySet<Listener>()
     private var appContext: Context? = null
     private var prefs: SharedPreferences? = null
 
-    private var cachedKey: String = ""
-    private var cachedBitmap: Bitmap? = null
-    private val thumbnailCache = HashMap<Int, Bitmap>()
+    // Static base bitmaps keyed purely by (mode, blurred). Never recycled while referenced by Drawables/ImageViews.
+    private val baseCache = ConcurrentHashMap<Pair<Int, Boolean>, Bitmap>()
+    private val inFlightBase = Collections.newSetFromMap(ConcurrentHashMap<Pair<Int, Boolean>, Boolean>())
+    private val thumbnailCache = ConcurrentHashMap<Int, Bitmap>()
+    private val thumbsPrewarming = AtomicBoolean(false)
+
+    @Volatile
     private var _mode: Int = MODE_MIST
+    @Volatile
     private var _dimLevel: Float = DEFAULT_DIM
+    @Volatile
     private var _blurEnabled: Boolean = false
 
     fun init(context: Context) {
@@ -82,6 +109,9 @@ object BvBackgroundManager {
         }
         _dimLevel = p.getFloat(KEY_DIM, DEFAULT_DIM).coerceIn(MIN_DIM, MAX_DIM)
         _blurEnabled = p.getBoolean(KEY_BLUR, false)
+        if (_mode != MODE_SOLID) {
+            prewarmAsync(ctx, _mode)
+        }
     }
 
     var mode: Int
@@ -92,8 +122,10 @@ object BvBackgroundManager {
             val clamped = value.coerceIn(MODE_SOLID, MODE_CUSTOM)
             if (_mode == clamped) return
             _mode = clamped
-            invalidateCaches()
             prefs?.edit()?.putInt(KEY_MODE, clamped)?.apply()
+            if (ctx != null && clamped != MODE_SOLID) {
+                prewarmAsync(ctx, clamped)
+            }
             notifyChanged()
         }
 
@@ -101,22 +133,36 @@ object BvBackgroundManager {
         get() = _dimLevel
         set(value) {
             val clamped = value.coerceIn(MIN_DIM, MAX_DIM)
-            if (abs(_dimLevel - clamped) < 0.005f) return
+            if (abs(_dimLevel - clamped) < 0.002f) return
             _dimLevel = clamped
-            invalidateCaches()
             prefs?.edit()?.putFloat(KEY_DIM, clamped)?.apply()
             notifyChanged()
         }
+
+    fun setDimLevelTransient(value: Float) {
+        _dimLevel = value.coerceIn(MIN_DIM, MAX_DIM)
+    }
+
+    fun commitDimLevel(value: Float) {
+        val clamped = value.coerceIn(MIN_DIM, MAX_DIM)
+        _dimLevel = clamped
+        prefs?.edit()?.putFloat(KEY_DIM, clamped)?.apply()
+        notifyChanged()
+    }
 
     var blurEnabled: Boolean
         get() = _blurEnabled
         set(value) {
             if (_blurEnabled == value) return
             _blurEnabled = value
-            invalidateCaches()
             prefs?.edit()?.putBoolean(KEY_BLUR, value)?.apply()
+            appContext?.let { ctx ->
+                if (_mode != MODE_SOLID) prewarmAsync(ctx, _mode)
+            }
             notifyChanged()
         }
+
+    fun isEffectiveBlur(): Boolean = _blurEnabled && !BvTheme.reduceTransparency
 
     fun hasWallpaper(): Boolean = _mode != MODE_SOLID
 
@@ -146,21 +192,108 @@ object BvBackgroundManager {
         _dimLevel = DEFAULT_DIM
         _blurEnabled = false
         _mode = MODE_MIST
-        invalidateCaches()
         prefs?.edit()
             ?.putFloat(KEY_DIM, DEFAULT_DIM)
             ?.putBoolean(KEY_BLUR, false)
             ?.putInt(KEY_MODE, MODE_MIST)
             ?.apply()
+        appContext?.let { prewarmAsync(it, MODE_MIST) }
         notifyChanged()
     }
 
-    fun previewThumbnailForMode(context: Context, m: Int): Bitmap? {
+    fun cachedThumbnailForMode(m: Int): Bitmap? {
         if (m == MODE_SOLID) return null
-        thumbnailCache[m]?.takeIf { !it.isRecycled }?.let { return it }
-        val bmp = decodeSourceBitmap(context, m, THUMB_MAX_PX) ?: return null
-        thumbnailCache[m] = bmp
-        return bmp
+        return thumbnailCache[m]?.takeIf { !it.isRecycled }
+    }
+
+    fun prewarmThumbnailsAsync(context: Context, onReady: () -> Unit) {
+        val ctx = context.applicationContext
+        val targets = listOf(MODE_MIST, MODE_ARCH, MODE_CUSTOM)
+        val allCached = targets.all { m ->
+            (m == MODE_CUSTOM && !hasCustomImageFile(ctx)) || thumbnailCache[m]?.isRecycled == false
+        }
+        if (allCached) {
+            onReady()
+            return
+        }
+        if (!thumbsPrewarming.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                for (m in targets) {
+                    if (m == MODE_CUSTOM && !hasCustomImageFile(ctx)) continue
+                    if (thumbnailCache[m]?.isRecycled == false) continue
+                    val bmp = decodeSourceBitmap(ctx, m, THUMB_MAX_PX)
+                    if (bmp != null) {
+                        thumbnailCache[m] = bmp
+                    }
+                }
+            } finally {
+                thumbsPrewarming.set(false)
+                mainHandler.post(onReady)
+            }
+        }
+    }
+
+    fun prewarmAsync(context: Context, targetMode: Int = _mode) {
+        if (targetMode == MODE_SOLID) return
+        val ctx = context.applicationContext
+        val sharpKey = targetMode to false
+        val blurKey = targetMode to true
+        val needSharp = baseCache[sharpKey]?.isRecycled != false
+        val needBlur = baseCache[blurKey]?.isRecycled != false
+        if (!needSharp && !needBlur) return
+        val addedSharp = needSharp && inFlightBase.add(sharpKey)
+        val addedBlur = needBlur && inFlightBase.add(blurKey)
+        if (!addedSharp && !addedBlur) return
+
+        worker.execute {
+            try {
+                var sharp = baseCache[sharpKey]?.takeIf { !it.isRecycled }
+                var notifyCurrent = false
+                if (sharp == null) {
+                    val decoded = decodeSourceBitmap(ctx, targetMode, MAX_DIM_PX)
+                    if (decoded != null) {
+                        sharp = decoded
+                        baseCache[sharpKey] = decoded
+                        if (_mode == targetMode && !isEffectiveBlur()) {
+                            notifyCurrent = true
+                        }
+                    }
+                }
+                val curBlurred = baseCache[blurKey]?.takeIf { !it.isRecycled }
+                if (curBlurred == null && sharp != null) {
+                    val small = scaleToMaxDimensionCopy(sharp, BLUR_MAX_PX)
+                    val mutable = if (small.isMutable && small.config == Bitmap.Config.ARGB_8888) {
+                        small
+                    } else {
+                        small.copy(Bitmap.Config.ARGB_8888, true)
+                    }
+                    BiliCore.blurBitmapInPlace(mutable, BLUR_RADIUS_PX)
+                    baseCache[blurKey] = mutable
+                    if (_mode == targetMode && isEffectiveBlur()) {
+                        notifyCurrent = true
+                    }
+                }
+                if (notifyCurrent) {
+                    mainHandler.post { notifyChanged() }
+                }
+            } finally {
+                inFlightBase.remove(sharpKey)
+                inFlightBase.remove(blurKey)
+            }
+        }
+    }
+
+    fun getCachedBaseBitmap(
+        context: Context,
+        targetMode: Int = _mode,
+        blurred: Boolean = isEffectiveBlur(),
+    ): Bitmap? {
+        if (targetMode == MODE_SOLID) return null
+        val exact = baseCache[targetMode to blurred]?.takeIf { !it.isRecycled }
+        if (exact != null) return exact
+        prewarmAsync(context, targetMode)
+        return baseCache[targetMode to !blurred]?.takeIf { !it.isRecycled }
     }
 
     fun importCustomImage(context: Context, uri: Uri, onDone: (Boolean) -> Unit) {
@@ -198,9 +331,11 @@ object BvBackgroundManager {
             mainHandler.post {
                 if (ok) {
                     thumbnailCache.remove(MODE_CUSTOM)
+                    baseCache.remove(MODE_CUSTOM to false)
+                    baseCache.remove(MODE_CUSTOM to true)
                     _mode = MODE_CUSTOM
-                    invalidateCaches()
                     prefs?.edit()?.putInt(KEY_MODE, MODE_CUSTOM)?.apply()
+                    prewarmAsync(app, MODE_CUSTOM)
                     notifyChanged()
                 }
                 onDone(ok)
@@ -209,82 +344,167 @@ object BvBackgroundManager {
     }
 
     fun applyToView(imageView: ImageView) {
-        val m = _mode
-        if (m == MODE_SOLID) {
+        if (!hasWallpaper()) {
             imageView.setImageDrawable(null)
+            imageView.background = null
             imageView.visibility = View.GONE
             return
         }
+        imageView.setImageDrawable(null)
+        applyBackdropDrawableToView(imageView)
+        imageView.visibility = View.VISIBLE
+    }
+
+    private val sliceBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val sliceVeilPaint = Paint().apply { style = Paint.Style.FILL }
+    private val sliceDstRect = RectF()
+
+    fun drawBackdropSlice(
+        context: Context,
+        canvas: Canvas,
+        dstW: Int,
+        dstH: Int,
+        rootW: Int,
+        rootH: Int,
+        offsetX: Int,
+        offsetY: Int,
+        scaleX: Float,
+        scaleY: Float,
+    ) {
         val dark = BvTheme.isDark
-        val applyBlur = _blurEnabled && !BvTheme.reduceTransparency
-        val dimPct = (_dimLevel * 100f).roundToInt()
-        val key = "$m:$dark:$dimPct:$applyBlur"
-        val bmp = if (cachedKey == key && cachedBitmap != null && !cachedBitmap!!.isRecycled) {
-            cachedBitmap
-        } else {
-            val baked = bakeWallpaper(imageView.context, m, dark, applyBlur)
-            if (baked != null) {
-                cachedKey = key
-                cachedBitmap = baked
-            }
-            baked
+        val fallbackColor = BvTheme.color(ColorRole.Background, dark)
+        canvas.drawColor(fallbackColor)
+        if (!hasWallpaper() || rootW <= 0 || rootH <= 0) {
+            return
         }
-        if (bmp != null) {
-            imageView.setImageBitmap(bmp)
-            imageView.visibility = View.VISIBLE
-        } else {
-            imageView.setImageDrawable(null)
-            imageView.visibility = View.GONE
-        }
-    }
+        val bmp = getCachedBaseBitmap(context) ?: return
+        if (bmp.isRecycled) return
 
-    fun bakePreviewBitmap(context: Context, outWidthPx: Int, outHeightPx: Int, dark: Boolean): Bitmap? {
-        if (_mode == MODE_SOLID || outWidthPx < 8 || outHeightPx < 8) return null
-        val applyBlur = _blurEnabled && !BvTheme.reduceTransparency
-        val src = decodeSourceBitmap(context, _mode, if (applyBlur) 420 else 720) ?: return null
-        return bakeOntoSize(src, outWidthPx, outHeightPx, dark, applyBlur, blurRadius = 10)
-    }
+        val srcW = max(1f, bmp.width.toFloat())
+        val srcH = max(1f, bmp.height.toFloat())
+        val rw = rootW.toFloat()
+        val rh = rootH.toFloat()
+        val scale = max(rw / srcW, rh / srcH)
+        val drawW = srcW * scale
+        val drawH = srcH * scale
+        val left = (rw - drawW) * 0.5f
+        val top = (rh - drawH) * 0.5f
+        sliceDstRect.set(left, top, left + drawW, top + drawH)
 
-    private fun bakeWallpaper(context: Context, m: Int, dark: Boolean, applyBlur: Boolean): Bitmap? {
-        val maxSide = if (applyBlur) 640 else MAX_DIM_PX
-        val src = decodeSourceBitmap(context, m, maxSide) ?: return null
-        return bakeOntoSize(src, src.width, src.height, dark, applyBlur, blurRadius = 12)
-    }
-
-    private fun bakeOntoSize(
-        source: Bitmap,
-        outW: Int,
-        outH: Int,
-        dark: Boolean,
-        applyBlur: Boolean,
-        blurRadius: Int,
-    ): Bitmap? {
-        val w = max(4, outW)
-        val h = max(4, outH)
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val srcW = max(1f, source.width.toFloat())
-        val srcH = max(1f, source.height.toFloat())
-        val fillScale = max(w / srcW, h / srcH)
-        val drawW = srcW * fillScale
-        val drawH = srcH * fillScale
-        val left = (w - drawW) * 0.5f
-        val top = (h - drawH) * 0.5f
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        canvas.drawBitmap(source, null, RectF(left, top, left + drawW, top + drawH), paint)
-        source.recycle()
-
-        if (applyBlur) {
-            BiliCore.blurBitmapInPlace(out, blurRadius)
-        }
+        val save = canvas.save()
+        canvas.clipRect(0, 0, dstW, dstH)
+        canvas.scale(scaleX, scaleY)
+        canvas.translate(-offsetX.toFloat(), -offsetY.toFloat())
+        canvas.drawBitmap(bmp, null, sliceDstRect, sliceBitmapPaint)
+        canvas.restoreToCount(save)
 
         val veilColor = BvTheme.color(ColorRole.BackgroundVeil, dark)
         val veilAlpha = (effectiveVeilAlpha(dark) * 255f).roundToInt().coerceIn(0, 255)
-        val veilPaint = Paint().apply {
-            color = ColorUtils.setAlphaComponent(veilColor, veilAlpha)
+        sliceVeilPaint.color = ColorUtils.setAlphaComponent(veilColor, veilAlpha)
+        canvas.drawRect(0f, 0f, dstW.toFloat(), dstH.toFloat(), sliceVeilPaint)
+    }
+
+    /**
+     * Applies an opaque backdrop onto a pushed full-screen page so underlying
+     * `VideoDetailPage` (`SurfaceView`) or `MePage` never bleeds through during
+     * navigation transitions.
+     */
+    fun applyOpaquePageBackdrop(view: View) {
+        if (!hasWallpaper()) {
+            view.setBackgroundColor(BvTheme.color(ColorRole.Background))
+            return
         }
-        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), veilPaint)
-        return out
+        applyBackdropDrawableToView(view)
+    }
+
+    private fun applyBackdropDrawableToView(view: View) {
+        val dark = BvTheme.isDark
+        val fallbackColor = BvTheme.color(ColorRole.Background, dark)
+        val veilColor = BvTheme.color(ColorRole.BackgroundVeil, dark)
+        val veilAlpha = (effectiveVeilAlpha(dark) * 255f).roundToInt().coerceIn(0, 255)
+        val bmp = getCachedBaseBitmap(view.context)
+        val existing = view.background as? PageBackdropDrawable
+        if (existing != null) {
+            existing.update(bmp, fallbackColor, veilColor, veilAlpha)
+        } else {
+            view.background = PageBackdropDrawable(bmp, fallbackColor, veilColor, veilAlpha)
+        }
+    }
+
+    private class PageBackdropDrawable(
+        private var bitmap: Bitmap?,
+        private var fallbackColor: Int,
+        private var veilColor: Int,
+        private var veilAlpha: Int,
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val fallbackPaint = Paint().apply {
+            color = fallbackColor
+            style = Paint.Style.FILL
+        }
+        private val veilPaint = Paint().apply {
+            color = ColorUtils.setAlphaComponent(veilColor, veilAlpha)
+            style = Paint.Style.FILL
+        }
+        private val dstRect = RectF()
+
+        fun update(bitmap: Bitmap?, fallbackColor: Int, veilColor: Int, veilAlpha: Int): Boolean {
+            if (this.bitmap === bitmap &&
+                this.fallbackColor == fallbackColor &&
+                this.veilColor == veilColor &&
+                this.veilAlpha == veilAlpha
+            ) {
+                return false
+            }
+            this.bitmap = bitmap
+            this.fallbackColor = fallbackColor
+            this.veilColor = veilColor
+            this.veilAlpha = veilAlpha
+            fallbackPaint.color = fallbackColor
+            veilPaint.color = ColorUtils.setAlphaComponent(veilColor, veilAlpha)
+            invalidateSelf()
+            return true
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val bw = b.width().toFloat()
+            val bh = b.height().toFloat()
+            if (bw <= 0f || bh <= 0f) return
+            val bmp = bitmap
+            if (bmp == null || bmp.isRecycled) {
+                canvas.drawRect(b, fallbackPaint)
+                return
+            }
+            val srcW = max(1f, bmp.width.toFloat())
+            val srcH = max(1f, bmp.height.toFloat())
+            val scale = max(bw / srcW, bh / srcH)
+            val drawW = srcW * scale
+            val drawH = srcH * scale
+            val left = b.left + (bw - drawW) * 0.5f
+            val top = b.top + (bh - drawH) * 0.5f
+            dstRect.set(left, top, left + drawW, top + drawH)
+
+            val save = canvas.save()
+            canvas.clipRect(b)
+            canvas.drawRect(b, fallbackPaint)
+            canvas.drawBitmap(bmp, null, dstRect, paint)
+            canvas.drawRect(b, veilPaint)
+            canvas.restoreToCount(save)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Suppress("OVERRIDE_DEPRECATION")
+        override fun getOpacity(): Int = PixelFormat.OPAQUE
     }
 
     private fun decodeSourceBitmap(context: Context, m: Int, maxDimPx: Int): Bitmap? {
@@ -360,6 +580,17 @@ object BvBackgroundManager {
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
+    private fun scaleToMaxDimensionCopy(bitmap: Bitmap, maxDim: Int): Bitmap {
+        val longest = max(bitmap.width, bitmap.height)
+        if (longest <= maxDim || longest <= 0) {
+            return bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        val ratio = maxDim.toFloat() / longest.toFloat()
+        val w = max(1, (bitmap.width * ratio).roundToInt())
+        val h = max(1, (bitmap.height * ratio).roundToInt())
+        return Bitmap.createScaledBitmap(bitmap, w, h, true)
+    }
+
     private fun scaleToMaxDimension(bitmap: Bitmap, maxDim: Int): Bitmap {
         val longest = max(bitmap.width, bitmap.height)
         if (longest <= maxDim || longest <= 0) return bitmap
@@ -380,11 +611,6 @@ object BvBackgroundManager {
     private fun customFile(context: Context): File = File(context.filesDir, CUSTOM_FILE)
 
     private fun hasCustomImageFile(context: Context): Boolean = customFile(context).exists()
-
-    private fun invalidateCaches() {
-        cachedKey = ""
-        cachedBitmap = null
-    }
 
     private fun notifyChanged() {
         for (l in listeners) l.onBackgroundChanged()

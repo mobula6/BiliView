@@ -53,12 +53,17 @@ class FavFolderSheet(
     private val currentSelected = HashSet<Long>()
     private val adapter = FolderAdapter()
     private var prevBackHandler: (() -> Boolean)? = null
+    private var dismissing = false
 
     init {
         isClickable = true
         backdrop.apply {
             setBackgroundColor(BvTheme.color(ColorRole.Overlay))
             visibility = if (embeddedInColumn) GONE else VISIBLE
+            if (!embeddedInColumn && !BvTheme.reduceMotion) {
+                alpha = 0f
+                animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+            }
             setOnClickListener { dismiss() }
         }
         addView(backdrop, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -70,7 +75,7 @@ class FavFolderSheet(
                 setBackgroundColor(BvTheme.color(ColorRole.Surface))
             } else {
                 setPadding(BvTheme.dp(18), BvTheme.dp(16), BvTheme.dp(18), BvTheme.dp(18))
-                background = BvComponents.roundedBg(ColorRole.Surface, 18f, ColorRole.CardBorder)
+                background = BvComponents.roundedBg(ColorRole.Surface, BvTheme.Radius.PANEL, ColorRole.CardBorder)
             }
             isClickable = true
         }
@@ -111,6 +116,7 @@ class FavFolderSheet(
         recycler.apply {
             layoutManager = LinearLayoutManager(context)
             adapter = this@FavFolderSheet.adapter
+            isVerticalScrollBarEnabled = false
             if (embeddedInColumn) {
                 setPadding(BvTheme.dp(14), BvTheme.dp(8), BvTheme.dp(14), BvTheme.dp(8))
                 clipToPadding = false
@@ -135,7 +141,7 @@ class FavFolderSheet(
             gravity = Gravity.CENTER
             setPadding(0, BvTheme.dp(11), 0, BvTheme.dp(11))
             BvTheme.applyText(this, TextRole.Button, ColorRole.OnAccent)
-            background = BvComponents.roundedBg(ColorRole.Accent, 12f)
+            background = BvComponents.roundedBg(ColorRole.Accent, BvTheme.Radius.CONTROL)
             BvComponents.applyPressFeedback(this)
             setOnClickListener {
                 val addIds = currentSelected.filter { !initialSelected.contains(it) }.joinToString(",")
@@ -250,8 +256,27 @@ class FavFolderSheet(
     }
 
     fun dismiss() {
+        if (dismissing) return
+        dismissing = true
         scope.cancel()
-        onDismiss()
+        backdrop.animate().setListener(null).cancel()
+        sheetCard.animate().setListener(null).cancel()
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            onDismiss()
+            return
+        }
+        if (!embeddedInColumn) {
+            backdrop.animate().alpha(0f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        }
+        val anim = sheetCard.animate()
+            .alpha(0f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+        if (embeddedInColumn) {
+            anim.translationX(BvTheme.dpF(200f))
+        } else {
+            anim.translationY(BvTheme.dpF(180f))
+        }
+        anim.withEndAction { onDismiss() }.start()
     }
 
     private inner class FolderAdapter : RecyclerView.Adapter<FolderHolder>() {

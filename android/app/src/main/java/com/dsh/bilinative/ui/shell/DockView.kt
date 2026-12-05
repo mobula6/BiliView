@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -31,6 +32,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.DrawableRes
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.OneShotPreDrawListener
 import com.dsh.bilinative.R
 import com.dsh.bilinative.theme.BvGlassView
 import com.dsh.bilinative.theme.BvTheme
@@ -116,6 +118,7 @@ class DockView(
         NavItem("search", "搜索", R.drawable.ic_search_22, R.drawable.ic_search_22),
         NavItem("me", "我的", R.drawable.ic_user_22, R.drawable.ic_user_filled_22),
     )
+    private val itemSpecById: Map<String, NavItem> = items.associateBy { it.id }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
@@ -148,13 +151,22 @@ class DockView(
     private val batteryView = BvBatteryView(context, onMedia = false)
     private val topDividerSlot = FrameLayout(context)
     private val topDivider = View(context)
+    private val itemHolderById = HashMap<String, ItemHolder>(items.size)
     private val itemHolders = ArrayList<ItemHolder>(items.size)
     private val dividerSlot = FrameLayout(context)
     private val divider = View(context)
     private val themeWrapper = FrameLayout(context)
     private val themeBtn = FrameLayout(context)
     private val themeIcon = BvComponents.createIconView(context, R.drawable.ic_sun_20, 20, ColorRole.TextSecondary)
+    private val trailingStatusStack = LinearLayout(context)
+    private val trailingClockLabel = TextView(context)
+    private val trailingBatteryView = BvBatteryView(context, onMedia = false)
     private val edgePeekBar = View(context)
+
+    private var currentConfig: DockCustomConfig = BvDockConfig.current()
+    private val dockConfigListener = BvDockConfig.Listener { config ->
+        applyCustomConfig(config)
+    }
 
     private var receiverRegistered = false
     private val statusReceiver = object : BroadcastReceiver() {
@@ -163,7 +175,10 @@ class DockView(
                 Intent.ACTION_TIME_TICK,
                 Intent.ACTION_TIME_CHANGED,
                 Intent.ACTION_TIMEZONE_CHANGED -> updateClockText()
-                Intent.ACTION_BATTERY_CHANGED -> batteryView.updateFromIntent(intent)
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    batteryView.updateFromIntent(intent)
+                    trailingBatteryView.updateFromIntent(intent)
+                }
             }
         }
     }
@@ -198,7 +213,10 @@ class DockView(
 
     private var appliedHorizontal: Boolean = false
     private var appliedWideHorizontal: Boolean = true
+    private var appliedNarrowPhoneBar: Boolean = false
+    private var appliedCornerRadiusDp: Float = BvTheme.Radius.DOCK
     private var containerWidthDp: Int = 1024
+    private var containerHeightDp: Int = 768
 
     private var pendingModeGesture = 0 // 0=none, 1=swipe, 2=drag, 3=quickScrub
     private var downRawX = 0f
@@ -211,13 +229,17 @@ class DockView(
     private var lastTapTimestampMs: Long = 0L
     private var lastTapWasSelected: Boolean = false
 
-    // Quick-scrub state matching iOS BNDockView.m:2054-2398
+    // Quick-scrub state matching iOS BNDockView.m:2054-2398 (extended to dual-axis for 4-edge support)
+    private var scrubHorizontalAxis = false
     private var scrubRestoresCapsule = false
     private var scrubRestoresExpanded = false
     private var scrubVisualActive = false
+    private var scrubLayoutReady = false
+    private var scrubPendingRawX = 0f
+    private var scrubPendingRawY = 0f
     private var hoveredScrubTarget: View? = null
-    private var lastScrubFingerY = 0f
-    private var lastScrubLensCenterY = 0f
+    private var lastScrubFingerPos = 0f
+    private var lastScrubLensCenterPos = 0f
     private var scrubSessionToken = 0
     private var currentLensAlpha = 0f
     private var lastScrubHoveredTarget: View? = null
@@ -227,8 +249,8 @@ class DockView(
     private var liquidLensScaleX = 1f
     private var liquidLensScaleY = 1f
     private var liquidLensAlphaAnim: ValueAnimator? = null
-    private var lensTargetY = 0f
-    private var lensDisplayY = 0f
+    private var lensTargetPos = 0f
+    private var lensDisplayPos = 0f
     private var lensTargetW = 0f
     private var lensTargetH = 0f
     private var lensSmoothVelDp = 0f
@@ -242,30 +264,40 @@ class DockView(
                 lensTicking = false
                 return
             }
-            lensDisplayY += (lensTargetY - lensDisplayY) * 0.45f
+            lensDisplayPos += (lensTargetPos - lensDisplayPos) * 0.45f
             lensSmoothVelDp *= 0.80f
             val base = liquidLensBaseSizePx.toFloat().coerceAtLeast(1f)
-            val clampedW = min(lensTargetW, BvTheme.dpF(54f)).coerceAtLeast(BvTheme.dpF(40f))
-            val clampedH = lensTargetH.coerceAtLeast(BvTheme.dpF(40f))
+            val maxW = if (scrubHorizontalAxis) BvTheme.dpF(84f) else BvTheme.dpF(54f)
+            val maxH = if (scrubHorizontalAxis) BvTheme.dpF(52f) else Float.MAX_VALUE
+            val clampedW = min(lensTargetW, maxW).coerceAtLeast(BvTheme.dpF(40f))
+            val clampedH = min(lensTargetH, maxH).coerceAtLeast(BvTheme.dpF(40f))
             val v = if (BvTheme.reduceMotion || !scrubVisualActive) 0f else lensSmoothVelDp.coerceIn(0f, 16f)
-            val dynSY = 1f + (v * 0.0065f).coerceAtMost(0.10f)
-            val dynSX = 1f - (v * 0.0025f).coerceAtMost(0.04f)
+            val stretchPrimary = 1f + (v * 0.0065f).coerceAtMost(0.10f)
+            val squeezePerp = 1f - (v * 0.0025f).coerceAtMost(0.04f)
+            val dynSX = if (scrubHorizontalAxis) stretchPrimary else squeezePerp
+            val dynSY = if (scrubHorizontalAxis) squeezePerp else stretchPrimary
             val wantSX = (clampedW / base) * dynSX
             val wantSY = (clampedH / base) * dynSY
             lensDisplayScaleX += (wantSX - lensDisplayScaleX) * 0.35f
             lensDisplayScaleY += (wantSY - lensDisplayScaleY) * 0.35f
 
-            val cx = (width - paddingLeft - paddingRight) * 0.5f
-            liquidLensView.translationX = cx - base * 0.5f
-            liquidLensView.translationY = lensDisplayY - paddingTop - base * 0.5f
+            if (scrubHorizontalAxis) {
+                val cy = (height - paddingTop - paddingBottom) * 0.5f
+                liquidLensView.translationX = lensDisplayPos - paddingLeft - base * 0.5f
+                liquidLensView.translationY = cy - base * 0.5f
+            } else {
+                val cx = (width - paddingLeft - paddingRight) * 0.5f
+                liquidLensView.translationX = cx - base * 0.5f
+                liquidLensView.translationY = lensDisplayPos - paddingTop - base * 0.5f
+            }
             if (!lensRevealAnimatorActive) {
                 liquidLensScaleX = lensDisplayScaleX
                 liquidLensScaleY = lensDisplayScaleY
                 liquidLensView.scaleX = lensDisplayScaleX
                 liquidLensView.scaleY = lensDisplayScaleY
             }
-            lastScrubLensCenterY = lensDisplayY
-            applyScrubVisuals(lensDisplayY, hoveredScrubTarget, active = scrubVisualActive)
+            lastScrubLensCenterPos = lensDisplayPos
+            applyScrubVisuals(lensDisplayPos, hoveredScrubTarget, active = scrubVisualActive)
             if (isScrubbing && lensTicking) {
                 Choreographer.getInstance().postFrameCallback(this)
             }
@@ -281,13 +313,16 @@ class DockView(
     )
 
     init {
+        BvDockConfig.init(context)
+        currentConfig = BvDockConfig.current()
+
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         dockEdge = DockEdge.fromCode(prefs.getInt(KEY_EDGE, DockEdge.LEFT.code))
         resolvedEdge = dockEdge
         dockAlign = DockAlign.fromCode(prefs.getInt(KEY_ALIGN, DockAlign.CENTER.code))
         isExpanded = BvPlaybackSettings.dockExpanded
         isCapsuleMode = prefs.getBoolean(KEY_CAPSULE, false)
-        isEdgeHidden = prefs.getBoolean(KEY_EDGE_HIDDEN, false) && !dockEdge.isHorizontal
+        isEdgeHidden = prefs.getBoolean(KEY_EDGE_HIDDEN, false)
         appliedHorizontal = dockEdge.isHorizontal
 
         clipChildren = true
@@ -370,7 +405,7 @@ class DockView(
         topDividerSlot.addView(topDivider, LayoutParams(BvTheme.dp(24), 1, Gravity.CENTER))
         container.addView(topDividerSlot)
 
-        // 5 Nav items
+        // 5 Nav items (instantiated in canonical map, attached in user custom order)
         for (spec in items) {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -396,15 +431,19 @@ class DockView(
             )
             val holder = ItemHolder(spec, row, iv, tv)
             installItemTouchAndClick(holder)
+            itemHolderById[spec.id] = holder
+        }
+        for (id in currentConfig.orderedIds) {
+            val holder = itemHolderById[id] ?: continue
             itemHolders.add(holder)
-            container.addView(row)
+            container.addView(holder.root)
         }
 
         // Bottom separator divider
         dividerSlot.addView(divider, LayoutParams(BvTheme.dp(24), 1, Gravity.CENTER))
         container.addView(dividerSlot)
 
-        // Bare Theme toggle (NO circle bg, 44×44dp touch target, 20dp sun/moon icon)
+        // Trailing tool slot: theme button OR non-clickable clock/battery widgets
         themeBtn.apply {
             isClickable = true
             isFocusable = true
@@ -430,19 +469,49 @@ class DockView(
             }
         }
         themeWrapper.addView(themeBtn, LayoutParams(BvTheme.dp(44), BvTheme.dp(44), Gravity.CENTER))
+
+        trailingStatusStack.apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = false
+            isFocusable = false
+            visibility = GONE
+        }
+        trailingClockLabel.apply {
+            maxLines = 1
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            isClickable = false
+            isFocusable = false
+        }
+        trailingStatusStack.addView(
+            trailingClockLabel,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+        )
+        trailingBatteryView.isClickable = false
+        trailingBatteryView.isFocusable = false
+        trailingStatusStack.addView(
+            trailingBatteryView,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(16)).apply {
+                topMargin = BvTheme.dp(2)
+                gravity = Gravity.CENTER_HORIZONTAL
+            },
+        )
+        themeWrapper.addView(trailingStatusStack, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         container.addView(themeWrapper)
 
-        // Edge semi-hidden peek grabber bar (4×36dp, r=4dp, 6dp from inner edge)
+        // Edge semi-hidden peek grabber bar (3×32dp vertical / 32×3dp horizontal, r=1.5dp)
         edgePeekBar.apply {
             visibility = GONE
             alpha = 0f
             isClickable = false
             isFocusable = false
         }
-        addView(edgePeekBar, LayoutParams(BvTheme.dp(4), BvTheme.dp(36), Gravity.CENTER_VERTICAL or Gravity.END))
+        addView(edgePeekBar, LayoutParams(BvTheme.dp(3), BvTheme.dp(32), Gravity.CENTER_VERTICAL or Gravity.END))
 
         updateClockText()
         batteryView.refresh(context)
+        trailingBatteryView.refresh(context)
         rebuildDockContentLayout(horizontal = dockEdge.isHorizontal, wideHorizontal = true, animatedFastFade = false)
         syncLiveBlurForState()
         applyTheme()
@@ -517,8 +586,14 @@ class DockView(
             receiverRegistered = true
         }
         BvPlaybackSettings.addDockExpandedListener(expandedListener)
+        BvDockConfig.addListener(dockConfigListener)
+        val latest = BvDockConfig.current()
+        if (latest != currentConfig) {
+            applyCustomConfig(latest, notifyGeometry = false)
+        }
         updateClockText()
         batteryView.refresh(context)
+        trailingBatteryView.refresh(context)
     }
 
     override fun onDetachedFromWindow() {
@@ -528,6 +603,7 @@ class DockView(
         indicatorAnimator?.cancel()
         indicatorThemeAnimator?.cancel()
         BvPlaybackSettings.removeDockExpandedListener(expandedListener)
+        BvDockConfig.removeListener(dockConfigListener)
         if (receiverRegistered) {
             try {
                 context.unregisterReceiver(statusReceiver)
@@ -537,7 +613,30 @@ class DockView(
         }
     }
 
-    fun getSectionTitles(): List<NavItem> = items
+    fun applyCustomConfig(config: DockCustomConfig = BvDockConfig.current(), notifyGeometry: Boolean = true) {
+        val oldOrder = itemHolders.map { it.spec.id }
+        currentConfig = config
+        if (oldOrder != config.orderedIds) {
+            for (h in itemHolders) {
+                container.removeView(h.root)
+            }
+            itemHolders.clear()
+            val insertBase = (container.indexOfChild(topDividerSlot) + 1).coerceAtLeast(0)
+            var offset = 0
+            for (id in config.orderedIds) {
+                val holder = itemHolderById[id] ?: continue
+                itemHolders.add(holder)
+                container.addView(holder.root, insertBase + offset)
+                offset++
+            }
+        }
+        rebuildDockContentLayout(horizontal = appliedHorizontal, wideHorizontal = appliedWideHorizontal, animatedFastFade = false)
+        if (notifyGeometry) {
+            onDockGeometryChanged()
+        }
+    }
+
+    fun getSectionTitles(): List<NavItem> = itemHolders.map { it.spec }
 
     fun effectiveExpanded(): Boolean = isExpanded
 
@@ -547,7 +646,7 @@ class DockView(
         dockEdge = edge
         dockAlign = align
         isCapsuleMode = capsule
-        isEdgeHidden = edgeHidden && !edge.isHorizontal
+        isEdgeHidden = edgeHidden
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
             .putInt(KEY_EDGE, edge.code)
             .putInt(KEY_ALIGN, align.code)
@@ -567,7 +666,7 @@ class DockView(
     }
 
     fun syncLiveBlurForState() {
-        val wantLive = !(isEdgeHidden && !appliedHorizontal && !isScrubbing)
+        val wantLive = !(isEdgeHidden && !isScrubbing)
         enableLiveBlur = wantLive
     }
 
@@ -584,62 +683,74 @@ class DockView(
     }
 
     fun setEdgeHidden(hidden: Boolean) {
-        val next = hidden && !resolvedEdge.isHorizontal
-        if (isEdgeHidden == next) return
-        isEdgeHidden = next
+        if (isEdgeHidden == hidden) return
+        isEdgeHidden = hidden
         persistDockState(dockEdge, dockAlign, isCapsuleMode, isEdgeHidden)
-        if (!next) {
+        if (!hidden) {
             syncLiveBlurForState()
         }
         updateEdgeHiddenVisuals(animated = !BvTheme.reduceMotion)
         onDockGeometryChanged()
     }
 
-    fun applyResolvedPlacement(edge: DockEdge, align: DockAlign, horizontal: Boolean, widthDp: Int) {
+    fun applyResolvedPlacement(
+        edge: DockEdge,
+        align: DockAlign,
+        horizontal: Boolean,
+        widthDp: Int,
+        heightDp: Int = containerHeightDp,
+        cornerRadiusDp: Float = if (horizontal && !isCapsuleMode && widthDp < 500) 24f else BvTheme.Radius.DOCK,
+    ) {
         // Keep user's saved `dockEdge` intact across portrait<->landscape rotations!
         resolvedEdge = edge
         dockAlign = align
         containerWidthDp = widthDp
+        containerHeightDp = heightDp
+        appliedCornerRadiusDp = cornerRadiusDp
         val wideHoriz = !horizontal || widthDp >= 500
-        if (horizontal && isEdgeHidden) {
-            isEdgeHidden = false
-        }
         rebuildDockContentLayout(horizontal = horizontal, wideHorizontal = wideHoriz, animatedFastFade = false)
         syncLiveBlurForState()
     }
 
-    fun morphForDragOrientation(previewEdge: DockEdge, widthDp: Int) {
+    fun morphForDragOrientation(
+        previewEdge: DockEdge,
+        widthDp: Int,
+        heightDp: Int = containerHeightDp,
+    ) {
         val horizontal = previewEdge.isHorizontal
         resolvedEdge = previewEdge
         containerWidthDp = widthDp
+        containerHeightDp = heightDp
+        appliedCornerRadiusDp = if (horizontal && !isCapsuleMode && widthDp < 500) 24f else BvTheme.Radius.DOCK
         val wideHoriz = !horizontal || widthDp >= 500
         rebuildDockContentLayout(horizontal = horizontal, wideHorizontal = wideHoriz, animatedFastFade = false)
     }
 
     private fun updateEdgeHiddenVisuals(animated: Boolean) {
-        val effectiveHidden = isEdgeHidden && !appliedHorizontal && !isScrubbing
+        val effectiveHidden = isEdgeHidden && !isScrubbing
         val stackTargetAlpha = if (effectiveHidden) 0f else 1f
         val peekTargetAlpha = if (effectiveHidden) 1f else 0f
 
-        val peekGravity = if (resolvedEdge == DockEdge.RIGHT) {
-            Gravity.CENTER_VERTICAL or Gravity.START
-        } else {
-            Gravity.CENTER_VERTICAL or Gravity.END
-        }
         val peekLp = (edgePeekBar.layoutParams as? LayoutParams)
-            ?: LayoutParams(BvTheme.dp(4), BvTheme.dp(36))
-        peekLp.gravity = peekGravity
-        if (resolvedEdge == DockEdge.RIGHT) {
-            peekLp.marginStart = BvTheme.dp(6)
-            peekLp.marginEnd = 0
+            ?: LayoutParams(BvTheme.dp(3), BvTheme.dp(32))
+        peekLp.marginStart = 0
+        peekLp.marginEnd = 0
+        peekLp.topMargin = 0
+        peekLp.bottomMargin = 0
+        if (resolvedEdge.isHorizontal) {
+            peekLp.width = BvTheme.dp(32)
+            peekLp.height = BvTheme.dp(3)
+            peekLp.gravity = Gravity.CENTER_HORIZONTAL or if (resolvedEdge == DockEdge.BOTTOM) Gravity.TOP else Gravity.BOTTOM
         } else {
-            peekLp.marginStart = 0
-            peekLp.marginEnd = BvTheme.dp(6)
+            peekLp.width = BvTheme.dp(3)
+            peekLp.height = BvTheme.dp(32)
+            peekLp.gravity = Gravity.CENTER_VERTICAL or if (resolvedEdge == DockEdge.RIGHT) Gravity.START else Gravity.END
         }
         edgePeekBar.layoutParams = peekLp
 
         if (effectiveHidden) {
             edgePeekBar.visibility = VISIBLE
+            requestLayout()
         }
 
         if (animated && width > 0) {
@@ -662,12 +773,45 @@ class DockView(
     private fun rebuildDockContentLayout(horizontal: Boolean, wideHorizontal: Boolean, animatedFastFade: Boolean) {
         appliedHorizontal = horizontal
         appliedWideHorizontal = wideHorizontal
-        setGlassRadiusDp(BvTheme.Radius.DOCK)
 
+        val config = currentConfig
         val effectiveCapsule = isCapsuleMode && !isScrubbing
         val effectiveExpanded = if (isScrubbing) false else isExpanded
+        val compactVertical = !horizontal && containerHeightDp in 1..459
         val compactItems = effectiveCapsule || (!horizontal && !effectiveExpanded)
-        val hideStatusAndDividers = effectiveCapsule || (horizontal && !wideHorizontal)
+        val narrowPhoneBar = horizontal && !wideHorizontal && !effectiveCapsule
+        appliedNarrowPhoneBar = narrowPhoneBar
+
+        val targetRadius = if (narrowPhoneBar) {
+            if (appliedCornerRadiusDp in 1f..(BvTheme.Radius.DOCK - 0.5f)) appliedCornerRadiusDp else 24f
+        } else {
+            BvTheme.Radius.DOCK
+        }
+        setGlassRadiusDp(targetRadius)
+        batteryView.setCompactStyle(narrowPhoneBar)
+        trailingBatteryView.setCompactStyle(narrowPhoneBar)
+
+        val showStatus = !effectiveCapsule && when (config.statusMode) {
+            DockStatusMode.AUTO -> !compactVertical && !(horizontal && !wideHorizontal)
+            DockStatusMode.TIME_AND_BATTERY,
+            DockStatusMode.TIME_ONLY,
+            DockStatusMode.BATTERY_ONLY -> true
+            DockStatusMode.OFF -> false
+        }
+        val showStatusClock = showStatus && config.statusMode != DockStatusMode.BATTERY_ONLY
+        val showStatusBattery = showStatus && config.statusMode != DockStatusMode.TIME_ONLY
+        val showTrailingSlot = !effectiveCapsule && config.trailingMode != DockTrailingMode.NONE
+
+        val userVisibleIds = config.orderedIds.filter { it !in config.hiddenIds }
+        val visibleIdSet = if (effectiveCapsule) {
+            if (userVisibleIds.size > 4) {
+                userVisibleIds.filter { it != "me" }.take(4).toSet()
+            } else {
+                userVisibleIds.toSet()
+            }
+        } else {
+            userVisibleIds.toSet()
+        }
 
         container.visibility = VISIBLE
         container.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -679,8 +823,16 @@ class DockView(
             horizontal && wideHorizontal -> {
                 setPadding(BvTheme.dp(10), BvTheme.dp(4), BvTheme.dp(10), BvTheme.dp(4))
             }
+            narrowPhoneBar -> {
+                val padH = BvTheme.dp(11)
+                setPadding(padH, BvTheme.dp(4), padH, BvTheme.dp(4))
+            }
             horizontal -> {
-                setPadding(BvTheme.dp(12), BvTheme.dp(4), BvTheme.dp(12), BvTheme.dp(4))
+                val padH = if (showStatus && showTrailingSlot) BvTheme.dp(8) else BvTheme.dp(10)
+                setPadding(padH, BvTheme.dp(4), padH, BvTheme.dp(4))
+            }
+            compactVertical -> {
+                setPadding(BvTheme.dp(4), BvTheme.dp(6), BvTheme.dp(4), BvTheme.dp(6))
             }
             effectiveCapsule -> {
                 setPadding(BvTheme.dp(4), BvTheme.dp(8), BvTheme.dp(4), BvTheme.dp(8))
@@ -693,32 +845,66 @@ class DockView(
         // Top grip bar: visible ONLY in vertical capsule (not scrubbing, not horizontal)
         val showGrip = effectiveCapsule && !horizontal
         setViewVisibilityWithFade(capsuleGripSlot, showGrip, animatedFastFade)
-        capsuleGripSlot.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(16)).apply {
+        capsuleGripSlot.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.MATCH_PARENT,
+            if (compactVertical) BvTheme.dp(14) else BvTheme.dp(16),
+        ).apply {
             bottomMargin = BvTheme.dp(2)
         }
 
         // Status clock + battery
-        setViewVisibilityWithFade(statusSlot, !hideStatusAndDividers, animatedFastFade)
+        setViewVisibilityWithFade(statusSlot, showStatus, animatedFastFade)
+        clockLabel.visibility = if (showStatusClock) VISIBLE else GONE
+        batteryView.visibility = if (showStatusBattery) VISIBLE else GONE
+        (clockLabel.layoutParams as? LinearLayout.LayoutParams)?.let { clp ->
+            val wantH = if (narrowPhoneBar) BvTheme.dp(14) else BvTheme.dp(17)
+            val wantTop = if (narrowPhoneBar) 0 else BvTheme.dp(1)
+            if (clp.height != wantH || clp.topMargin != wantTop) {
+                clp.height = wantH
+                clp.topMargin = wantTop
+                clockLabel.layoutParams = clp
+            }
+        }
+        (batteryView.layoutParams as? LinearLayout.LayoutParams)?.let { blp ->
+            val wantH = if (narrowPhoneBar) BvTheme.dp(14) else BvTheme.dp(16)
+            val wantTop = if (showStatusClock) BvTheme.dp(if (narrowPhoneBar) 2 else 3) else 0
+            if (blp.height != wantH || blp.topMargin != wantTop) {
+                blp.height = wantH
+                blp.topMargin = wantTop
+                batteryView.layoutParams = blp
+            }
+        }
+        statusContent.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         statusSlot.layoutParams = if (horizontal) {
-            LinearLayout.LayoutParams(BvTheme.dp(62), LayoutParams.MATCH_PARENT).apply {
-                marginEnd = BvTheme.dp(2)
+            val statusW = when (config.statusMode) {
+                DockStatusMode.TIME_ONLY -> if (wideHorizontal) BvTheme.dp(46) else BvTheme.dp(38)
+                DockStatusMode.BATTERY_ONLY -> if (wideHorizontal) BvTheme.dp(44) else BvTheme.dp(36)
+                else -> if (wideHorizontal) BvTheme.dp(62) else BvTheme.dp(42)
+            }
+            LinearLayout.LayoutParams(statusW, LayoutParams.MATCH_PARENT).apply {
+                marginEnd = if (narrowPhoneBar) 0 else BvTheme.dp(2)
             }
         } else {
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(40)).apply {
+            val statusH = when {
+                !showStatus -> BvTheme.dp(40)
+                showStatusClock && showStatusBattery -> if (compactVertical) BvTheme.dp(34) else BvTheme.dp(40)
+                else -> BvTheme.dp(22)
+            }
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, statusH).apply {
                 bottomMargin = BvTheme.dp(2)
             }
         }
 
-        // Top divider (22dp × 1px hairline)
-        setViewVisibilityWithFade(topDividerSlot, !hideStatusAndDividers, animatedFastFade)
+        // Top divider (20-22dp × 1px hairline)
+        setViewVisibilityWithFade(topDividerSlot, showStatus, animatedFastFade)
         topDivider.layoutParams = if (horizontal) {
-            LayoutParams(1, BvTheme.dp(22), Gravity.CENTER)
+            LayoutParams(1, BvTheme.dp(if (narrowPhoneBar) 20 else 22), Gravity.CENTER)
         } else {
             LayoutParams(BvTheme.dp(22), 1, Gravity.CENTER)
         }
         topDividerSlot.layoutParams = if (horizontal) {
-            LinearLayout.LayoutParams(BvTheme.dp(9), LayoutParams.MATCH_PARENT).apply {
-                marginEnd = BvTheme.dp(2)
+            LinearLayout.LayoutParams(if (wideHorizontal) BvTheme.dp(9) else BvTheme.dp(7), LayoutParams.MATCH_PARENT).apply {
+                marginEnd = if (narrowPhoneBar) 0 else BvTheme.dp(2)
             }
         } else {
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(9)).apply {
@@ -727,63 +913,144 @@ class DockView(
         }
 
         // Nav items
-        itemHolders.forEachIndexed { idx, holder ->
-            val isMe = holder.spec.id == "me"
-            val visible = !(effectiveCapsule && isMe)
+        val visibleHolders = itemHolders.filter { it.spec.id in visibleIdSet }
+        val compactItemH = if (compactVertical && showStatus) BvTheme.dp(36) else BvTheme.dp(42)
+        val navIconDp = if (narrowPhoneBar) 21 else 24
+        for (holder in itemHolders) {
+            val visible = holder.spec.id in visibleIdSet
             setViewVisibilityWithFade(holder.root, visible, animatedFastFade)
             holder.compact = compactItems
             holder.label.visibility = if (compactItems) GONE else VISIBLE
 
             holder.root.gravity = if (compactItems) Gravity.CENTER else Gravity.CENTER_HORIZONTAL
             val iconLp = (holder.icon.layoutParams as? LinearLayout.LayoutParams)
-                ?: LinearLayout.LayoutParams(BvTheme.dp(24), BvTheme.dp(24))
-            iconLp.width = BvTheme.dp(24)
-            iconLp.height = BvTheme.dp(24)
-            iconLp.topMargin = if (compactItems) 0 else BvTheme.dp(6)
+                ?: LinearLayout.LayoutParams(BvTheme.dp(navIconDp), BvTheme.dp(navIconDp))
+            iconLp.width = BvTheme.dp(navIconDp)
+            iconLp.height = BvTheme.dp(navIconDp)
+            iconLp.topMargin = when {
+                compactItems -> 0
+                narrowPhoneBar -> BvTheme.dp(4)
+                compactVertical -> BvTheme.dp(2)
+                else -> BvTheme.dp(6)
+            }
             iconLp.gravity = Gravity.CENTER_HORIZONTAL
             holder.icon.layoutParams = iconLp
 
-            val hasNextVisibleItem = if (effectiveCapsule) {
-                idx < itemHolders.lastIndex - 1
+            (holder.label.layoutParams as? LinearLayout.LayoutParams)?.let { llp ->
+                val wantLabelH = if (narrowPhoneBar) BvTheme.dp(13) else BvTheme.dp(14)
+                val wantLabelTop = BvTheme.dp(2)
+                if (llp.height != wantLabelH || llp.topMargin != wantLabelTop) {
+                    llp.height = wantLabelH
+                    llp.topMargin = wantLabelTop
+                    holder.label.layoutParams = llp
+                }
+            }
+
+            val visIdx = visibleHolders.indexOf(holder)
+            val hasNextNav = visIdx in 0 until visibleHolders.lastIndex
+            val hasNextNonNarrow = if (effectiveCapsule) {
+                hasNextNav
             } else {
-                true
+                hasNextNav || (showTrailingSlot && visIdx == visibleHolders.lastIndex)
             }
             holder.root.layoutParams = if (horizontal) {
+                val gapPx = when {
+                    narrowPhoneBar -> if (hasNextNav) BvTheme.dp(1) else 0
+                    hasNextNonNarrow -> BvTheme.dp(2)
+                    else -> 0
+                }
                 LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-                    marginEnd = if (hasNextVisibleItem) BvTheme.dp(2) else 0
+                    marginEnd = gapPx
                 }
             } else {
-                val itemH = if (effectiveCapsule) BvTheme.dp(44) else BvTheme.dp(52)
+                val itemH = when {
+                    compactVertical -> compactItemH
+                    effectiveCapsule -> BvTheme.dp(44)
+                    else -> BvTheme.dp(52)
+                }
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, itemH).apply {
-                    bottomMargin = if (hasNextVisibleItem) BvTheme.dp(2) else 0
+                    bottomMargin = if (hasNextNonNarrow) {
+                        if (compactVertical) BvTheme.dp(1) else BvTheme.dp(2)
+                    } else {
+                        0
+                    }
                 }
             }
         }
 
-        // Bottom divider (22dp × 1px hairline)
-        setViewVisibilityWithFade(dividerSlot, !hideStatusAndDividers, animatedFastFade)
+        // Bottom divider (20-22dp × 1px hairline) — symmetrical whenever trailing slot is enabled
+        val showBottomDivider = showTrailingSlot
+        setViewVisibilityWithFade(dividerSlot, showBottomDivider, animatedFastFade)
         divider.layoutParams = if (horizontal) {
-            LayoutParams(1, BvTheme.dp(22), Gravity.CENTER)
+            LayoutParams(1, BvTheme.dp(if (narrowPhoneBar) 20 else 22), Gravity.CENTER)
         } else {
             LayoutParams(BvTheme.dp(22), 1, Gravity.CENTER)
         }
         dividerSlot.layoutParams = if (horizontal) {
-            LinearLayout.LayoutParams(BvTheme.dp(9), LayoutParams.MATCH_PARENT).apply {
-                marginEnd = BvTheme.dp(2)
+            LinearLayout.LayoutParams(if (wideHorizontal) BvTheme.dp(9) else BvTheme.dp(7), LayoutParams.MATCH_PARENT).apply {
+                marginEnd = if (narrowPhoneBar) 0 else BvTheme.dp(2)
             }
         } else {
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(13)).apply {
+            LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT,
+                if (compactVertical) BvTheme.dp(9) else BvTheme.dp(13),
+            ).apply {
                 bottomMargin = BvTheme.dp(2)
             }
         }
 
-        // Theme button wrapper (44dp vertical / 46dp horiz wide / 42dp horiz narrow; GONE in capsule)
-        setViewVisibilityWithFade(themeWrapper, !effectiveCapsule, animatedFastFade)
+        // Trailing tool wrapper (Theme / Battery / Time / Time+Battery / None)
+        val tMode = config.trailingMode
+        setViewVisibilityWithFade(themeWrapper, showTrailingSlot, animatedFastFade)
+        themeBtn.visibility = if (tMode == DockTrailingMode.THEME) VISIBLE else GONE
+        (themeBtn.layoutParams as? LayoutParams)?.let { btnLp ->
+            val btnPx = BvTheme.dp(if (narrowPhoneBar) 34 else 44)
+            if (btnLp.width != btnPx || btnLp.height != btnPx) {
+                btnLp.width = btnPx
+                btnLp.height = btnPx
+                btnLp.gravity = Gravity.CENTER
+                themeBtn.layoutParams = btnLp
+            }
+        }
+        (themeIcon.layoutParams as? LayoutParams)?.let { tiLp ->
+            val tiPx = BvTheme.dp(if (narrowPhoneBar) 19 else 20)
+            if (tiLp.width != tiPx || tiLp.height != tiPx) {
+                tiLp.width = tiPx
+                tiLp.height = tiPx
+                tiLp.gravity = Gravity.CENTER
+                themeIcon.layoutParams = tiLp
+            }
+        }
+        trailingStatusStack.visibility = if (tMode == DockTrailingMode.THEME || tMode == DockTrailingMode.NONE) GONE else VISIBLE
+        trailingClockLabel.visibility = if (tMode == DockTrailingMode.TIME || tMode == DockTrailingMode.TIME_AND_BATTERY) VISIBLE else GONE
+        trailingBatteryView.visibility = if (tMode == DockTrailingMode.BATTERY || tMode == DockTrailingMode.TIME_AND_BATTERY) VISIBLE else GONE
+        (trailingBatteryView.layoutParams as? LinearLayout.LayoutParams)?.let { blp ->
+            val wantH = if (narrowPhoneBar) BvTheme.dp(14) else BvTheme.dp(16)
+            val wantTop = if (tMode == DockTrailingMode.TIME_AND_BATTERY) BvTheme.dp(2) else 0
+            if (blp.height != wantH || blp.topMargin != wantTop) {
+                blp.height = wantH
+                blp.topMargin = wantTop
+                trailingBatteryView.layoutParams = blp
+            }
+        }
         themeWrapper.layoutParams = if (horizontal) {
-            val tw = if (wideHorizontal) BvTheme.dp(46) else BvTheme.dp(42)
+            val tw = when {
+                narrowPhoneBar -> when (tMode) {
+                    DockTrailingMode.BATTERY -> BvTheme.dp(36)
+                    DockTrailingMode.TIME -> BvTheme.dp(38)
+                    DockTrailingMode.TIME_AND_BATTERY -> BvTheme.dp(42)
+                    else -> BvTheme.dp(34)
+                }
+                tMode == DockTrailingMode.BATTERY || tMode == DockTrailingMode.TIME_AND_BATTERY -> BvTheme.dp(48)
+                wideHorizontal -> BvTheme.dp(46)
+                else -> BvTheme.dp(38)
+            }
             LinearLayout.LayoutParams(tw, LayoutParams.MATCH_PARENT)
         } else {
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(44))
+            LinearLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT,
+                if (compactVertical) BvTheme.dp(36) else BvTheme.dp(44),
+            )
         }
 
         updateEdgeHiddenVisuals(animated = false)
@@ -819,11 +1086,13 @@ class DockView(
     }
 
     private fun updateClockText() {
-        clockLabel.text = timeFormat.format(Date())
+        val text = timeFormat.format(Date())
+        clockLabel.text = text
+        trailingClockLabel.text = text
     }
 
     fun setSelectedSection(section: String) {
-        if (items.none { it.id == section }) return
+        if (itemSpecById[section] == null) return
         val changed = selectedSection != section
         selectedSection = section
         applyTheme()
@@ -832,16 +1101,33 @@ class DockView(
 
     override fun applyTheme() {
         super.applyTheme()
-        BvTheme.applyText(clockLabel, TextRole.CommentName, ColorRole.TextPrimary, monospacedDigits = true)
+        if (appliedNarrowPhoneBar) {
+            BvTheme.applyText(clockLabel, TextRole.DockLabel, ColorRole.TextPrimary, monospacedDigits = true)
+            clockLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            clockLabel.typeface = BvTheme.semiboldTypeface()
+        } else {
+            BvTheme.applyText(clockLabel, TextRole.CommentName, ColorRole.TextPrimary, monospacedDigits = true)
+        }
         batteryView.applyTheme()
+        if (currentConfig.trailingMode == DockTrailingMode.TIME_AND_BATTERY) {
+            BvTheme.applyText(trailingClockLabel, TextRole.DockLabel, ColorRole.TextPrimary, monospacedDigits = true)
+            trailingClockLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        } else if (appliedNarrowPhoneBar) {
+            BvTheme.applyText(trailingClockLabel, TextRole.DockLabel, ColorRole.TextPrimary, monospacedDigits = true)
+            trailingClockLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            trailingClockLabel.typeface = BvTheme.semiboldTypeface()
+        } else {
+            BvTheme.applyText(trailingClockLabel, TextRole.CommentName, ColorRole.TextPrimary, monospacedDigits = true)
+        }
+        trailingBatteryView.applyTheme()
 
         val dockDividerColor = BvTheme.color(ColorRole.DockDivider)
         topDivider.setBackgroundColor(dockDividerColor)
         divider.setBackgroundColor(dockDividerColor)
         capsuleGripBar.background = BvComponents.roundedBg(ColorRole.Separator, 1.5f)
         edgePeekBar.background = BvComponents.roundedBgColor(
-            ColorUtils.setAlphaComponent(BvTheme.color(ColorRole.TextSecondary), (255f * 0.65f).roundToInt()),
-            BvTheme.Radius.MICRO,
+            ColorUtils.setAlphaComponent(BvTheme.color(ColorRole.TextSecondary), (255f * 0.72f).roundToInt()),
+            1.5f,
         )
 
         val targetIndicatorColor = BvTheme.color(ColorRole.AccentSoft)
@@ -866,7 +1152,7 @@ class DockView(
         applyLiquidLensTheme()
 
         if (isScrubbing) {
-            applyScrubVisuals(lastScrubLensCenterY, hoveredScrubTarget, scrubVisualActive)
+            applyScrubVisuals(lastScrubLensCenterPos, hoveredScrubTarget, scrubVisualActive)
         } else {
             for (holder in itemHolders) {
                 val selected = holder.spec.id == selectedSection
@@ -928,8 +1214,16 @@ class DockView(
             return
         }
         val capsulePill = isCapsuleMode && !isEdgeHidden
-        val hInset = if (capsulePill) 0f else BvTheme.dpF(3f)
-        val vInset = if (capsulePill) 0f else BvTheme.dpF(1f)
+        val hInset = when {
+            capsulePill -> 0f
+            appliedNarrowPhoneBar -> BvTheme.dpF(1f)
+            else -> BvTheme.dpF(2f)
+        }
+        val vInset = when {
+            capsulePill -> 0f
+            appliedNarrowPhoneBar -> BvTheme.dpF(1f)
+            else -> BvTheme.dpF(if (appliedHorizontal) 2f else 1f)
+        }
 
         tmpHitRect.set(0, 0, target.root.width, target.root.height)
         offsetDescendantRectToMyCoords(target.root, tmpHitRect)
@@ -941,10 +1235,10 @@ class DockView(
         val tBottom = tmpHitRect.bottom - paddingTop - vInset
         val tw = (tRight - tLeft).coerceAtLeast(1f)
         val th = (tBottom - tTop).coerceAtLeast(1f)
-        val tRadius = if (capsulePill) {
-            floor(min(tw, th) * 0.5f)
-        } else {
-            BvTheme.dpF(BvTheme.Radius.SURFACE)
+        val tRadius = when {
+            capsulePill -> floor(min(tw, th) * 0.5f)
+            appliedNarrowPhoneBar -> BvTheme.dpF(BvTheme.Radius.DOCK_INNER)
+            else -> BvTheme.dpF(BvTheme.Radius.DOCK_INNER)
         }
 
         if (selectionIndicator.visibility != VISIBLE) {
@@ -1017,63 +1311,112 @@ class DockView(
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        layoutEdgePeekBarCentered()
         if (indicatorAnimator?.isRunning != true) {
             placeSelectionIndicator(animated = false)
         }
-        if (isScrubbing && liquidLensView.visibility == VISIBLE && width > 0) {
+        if (isScrubbing && liquidLensView.visibility == VISIBLE && width > 0 && height > 0) {
             val base = liquidLensBaseSizePx.toFloat().coerceAtLeast(1f)
-            val cx = (width - paddingLeft - paddingRight) * 0.5f
-            liquidLensView.translationX = cx - base * 0.5f
-            if (!lensTicking) {
-                liquidLensView.translationY = lastScrubLensCenterY - paddingTop - base * 0.5f
+            if (scrubHorizontalAxis) {
+                val cy = (height - paddingTop - paddingBottom) * 0.5f
+                liquidLensView.translationY = cy - base * 0.5f
+                if (!lensTicking) {
+                    liquidLensView.translationX = lastScrubLensCenterPos - paddingLeft - base * 0.5f
+                }
+            } else {
+                val cx = (width - paddingLeft - paddingRight) * 0.5f
+                liquidLensView.translationX = cx - base * 0.5f
+                if (!lensTicking) {
+                    liquidLensView.translationY = lastScrubLensCenterPos - paddingTop - base * 0.5f
+                }
             }
         }
     }
 
+    private fun layoutEdgePeekBarCentered() {
+        if (edgePeekBar.visibility == GONE || width <= 0 || height <= 0) return
+        val peekPx = BvTheme.dpF(10f)
+        if (resolvedEdge.isHorizontal) {
+            val barW = BvTheme.dp(32).coerceAtMost(width)
+            val barH = BvTheme.dp(3)
+            val l = ((width - barW) * 0.5f).roundToInt()
+            val t = if (resolvedEdge == DockEdge.BOTTOM) {
+                ((peekPx - barH) * 0.5f).roundToInt().coerceAtLeast(0)
+            } else {
+                (height - ((peekPx + barH) * 0.5f).roundToInt()).coerceAtLeast(0)
+            }
+            edgePeekBar.layout(l, t, l + barW, t + barH)
+        } else {
+            val barW = BvTheme.dp(3)
+            val barH = BvTheme.dp(32).coerceAtMost(height)
+            val t = ((height - barH) * 0.5f).roundToInt()
+            val l = if (resolvedEdge == DockEdge.RIGHT) {
+                ((peekPx - barW) * 0.5f).roundToInt().coerceAtLeast(0)
+            } else {
+                (width - ((peekPx + barW) * 0.5f).roundToInt()).coerceAtLeast(0)
+            }
+            edgePeekBar.layout(l, t, l + barW, t + barH)
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Edge-Hidden 0.22s Quick-Scrub & Liquid Glass Floating Lens
+    // Edge-Hidden 0.22s Quick-Scrub & Liquid Glass Floating Lens (Dual-Axis)
     // -------------------------------------------------------------------------
 
     private fun quickScrubTargets(): List<View> {
         val list = ArrayList<View>(itemHolders.size + 1)
-        for (h in itemHolders) list.add(h.root)
-        list.add(themeWrapper)
+        for (h in itemHolders) {
+            if (h.root.visibility == VISIBLE) list.add(h.root)
+        }
+        if (currentConfig.trailingMode == DockTrailingMode.THEME && themeWrapper.visibility == VISIBLE) {
+            list.add(themeWrapper)
+        }
         return list
     }
 
     private data class ScrubHitResult(
         val target: View?,
         val targetRect: Rect,
-        val firstMidY: Float,
-        val lastMidY: Float,
+        val firstMid: Float,
+        val lastMid: Float,
         val defaultSizeW: Float,
         val defaultSizeH: Float,
     )
 
-    private fun resolveScrubTarget(fingerY: Float, currentTarget: View?, allowAnyFrame: Boolean): ScrubHitResult {
-        val targets = quickScrubTargets()
+    private fun resolveScrubTarget(fingerPos: Float, currentTarget: View?, allowAnyFrame: Boolean): ScrubHitResult {
+        val targets = quickScrubTargets().filter { it.width > 0 && it.height > 0 && it.isShown }
         val rect = Rect()
         if (targets.isEmpty()) {
             return ScrubHitResult(null, rect, 0f, 0f, 0f, 0f)
         }
-        val firstR = Rect(0, 0, targets.first().width, targets.first().height)
-        offsetDescendantRectToMyCoords(targets.first(), firstR)
-        val lastR = Rect(0, 0, targets.last().width, targets.last().height)
-        offsetDescendantRectToMyCoords(targets.last(), lastR)
-
-        val firstMidY = firstR.exactCenterY()
-        val lastMidY = lastR.exactCenterY()
+        var minMid = Float.MAX_VALUE
+        var maxMid = -Float.MAX_VALUE
+        var defW = 0f
+        var defH = 0f
         val pad2 = BvTheme.dpF(2f)
-        val defW = firstR.width() + pad2
-        val defH = firstR.height() + pad2
+        for (t in targets) {
+            val r = Rect(0, 0, t.width, t.height)
+            offsetDescendantRectToMyCoords(t, r)
+            val mid = if (scrubHorizontalAxis) r.exactCenterX() else r.exactCenterY()
+            if (mid < minMid) minMid = mid
+            if (mid > maxMid) maxMid = mid
+            if (defW <= 0f) {
+                defW = r.width() + pad2
+                defH = r.height() + pad2
+            }
+        }
+        val firstMid = minMid
+        val lastMid = max(minMid, maxMid)
 
         // Rule A: Direct inner icon zone hit
         for (t in targets) {
             val r = Rect(0, 0, t.width, t.height)
             offsetDescendantRectToMyCoords(t, r)
-            val innerHalf = min(BvTheme.dpF(18f), r.height() * 0.36f)
-            if (abs(fingerY - r.exactCenterY()) <= innerHalf) {
-                return ScrubHitResult(t, r, firstMidY, lastMidY, defW, defH)
+            val span = if (scrubHorizontalAxis) r.width() else r.height()
+            val mid = if (scrubHorizontalAxis) r.exactCenterX() else r.exactCenterY()
+            val innerHalf = min(BvTheme.dpF(18f), span * 0.36f)
+            if (abs(fingerPos - mid) <= innerHalf) {
+                return ScrubHitResult(t, r, firstMid, lastMid, defW, defH)
             }
         }
 
@@ -1083,11 +1426,13 @@ class DockView(
             for (t in targets) {
                 val r = Rect(0, 0, t.width, t.height)
                 offsetDescendantRectToMyCoords(t, r)
-                if (fingerY >= r.top + eps && fingerY <= r.bottom - eps) {
-                    return ScrubHitResult(t, r, firstMidY, lastMidY, defW, defH)
+                val start = if (scrubHorizontalAxis) r.left else r.top
+                val end = if (scrubHorizontalAxis) r.right else r.bottom
+                if (fingerPos >= start + eps && fingerPos <= end - eps) {
+                    return ScrubHitResult(t, r, firstMid, lastMid, defW, defH)
                 }
             }
-            return ScrubHitResult(null, rect, firstMidY, lastMidY, defW, defH)
+            return ScrubHitResult(null, rect, firstMid, lastMid, defW, defH)
         }
 
         // Rule C: Hysteresis retention while still inside current target frame
@@ -1095,16 +1440,18 @@ class DockView(
             val r = Rect(0, 0, currentTarget.width, currentTarget.height)
             offsetDescendantRectToMyCoords(currentTarget, r)
             val eps = BvTheme.dpF(2f)
-            if (fingerY >= r.top + eps && fingerY <= r.bottom - eps) {
-                return ScrubHitResult(currentTarget, r, firstMidY, lastMidY, defW, defH)
+            val start = if (scrubHorizontalAxis) r.left else r.top
+            val end = if (scrubHorizontalAxis) r.right else r.bottom
+            if (fingerPos >= start + eps && fingerPos <= end - eps) {
+                return ScrubHitResult(currentTarget, r, firstMid, lastMid, defW, defH)
             }
         }
 
         // Rule D: Inter-icon gap
-        return ScrubHitResult(null, rect, firstMidY, lastMidY, defW, defH)
+        return ScrubHitResult(null, rect, firstMid, lastMid, defW, defH)
     }
 
-    private fun applyScrubVisuals(lensCenterY: Float, hoveredTarget: View?, active: Boolean) {
+    private fun applyScrubVisuals(lensCenterPos: Float, hoveredTarget: View?, active: Boolean) {
         val wantLensHovered = active
         if (lastLensHoveredColorState != wantLensHovered) {
             lastLensHoveredColorState = wantLensHovered
@@ -1119,9 +1466,11 @@ class DockView(
         lastScrubActiveState = active
 
         for (h in itemHolders) {
+            if (h.root.visibility != VISIBLE) continue
             val r = Rect(0, 0, h.root.width, h.root.height)
             offsetDescendantRectToMyCoords(h.root, r)
-            val p = if (active) (1f - abs(lensCenterY - r.exactCenterY()) / radiusPx).coerceIn(0f, 1f) else 0f
+            val center = if (scrubHorizontalAxis) r.exactCenterX() else r.exactCenterY()
+            val p = if (active) (1f - abs(lensCenterPos - center) / radiusPx).coerceIn(0f, 1f) else 0f
             val scale = 1f + 0.14f * p
             h.icon.scaleX = scale
             h.icon.scaleY = scale
@@ -1131,22 +1480,25 @@ class DockView(
                 BvComponents.tintIcon(h.icon, if (isHovered) ColorRole.Accent else ColorRole.TextSecondary)
             }
         }
-        val tr = Rect(0, 0, themeWrapper.width, themeWrapper.height)
-        offsetDescendantRectToMyCoords(themeWrapper, tr)
-        val tp = if (active) (1f - abs(lensCenterY - tr.exactCenterY()) / radiusPx).coerceIn(0f, 1f) else 0f
-        val tScale = 1f + 0.14f * tp
-        themeIcon.scaleX = tScale
-        themeIcon.scaleY = tScale
-        if (targetChanged) {
-            val themeHovered = hoveredTarget === themeWrapper
-            themeIcon.setImageResource(
-                if (BvTheme.isDark) {
-                    if (themeHovered) R.drawable.ic_sun_filled_20 else R.drawable.ic_sun_20
-                } else {
-                    if (themeHovered) R.drawable.ic_moon_filled_20 else R.drawable.ic_moon_20
-                },
-            )
-            BvComponents.tintIcon(themeIcon, if (themeHovered) ColorRole.Accent else ColorRole.TextSecondary)
+        if (currentConfig.trailingMode == DockTrailingMode.THEME && themeWrapper.visibility == VISIBLE) {
+            val tr = Rect(0, 0, themeWrapper.width, themeWrapper.height)
+            offsetDescendantRectToMyCoords(themeWrapper, tr)
+            val tCenter = if (scrubHorizontalAxis) tr.exactCenterX() else tr.exactCenterY()
+            val tp = if (active) (1f - abs(lensCenterPos - tCenter) / radiusPx).coerceIn(0f, 1f) else 0f
+            val tScale = 1f + 0.14f * tp
+            themeIcon.scaleX = tScale
+            themeIcon.scaleY = tScale
+            if (targetChanged) {
+                val themeHovered = hoveredTarget === themeWrapper
+                themeIcon.setImageResource(
+                    if (BvTheme.isDark) {
+                        if (themeHovered) R.drawable.ic_sun_filled_20 else R.drawable.ic_sun_20
+                    } else {
+                        if (themeHovered) R.drawable.ic_moon_filled_20 else R.drawable.ic_moon_20
+                    },
+                )
+                BvComponents.tintIcon(themeIcon, if (themeHovered) ColorRole.Accent else ColorRole.TextSecondary)
+            }
         }
     }
 
@@ -1176,15 +1528,23 @@ class DockView(
         }
     }
 
-    private fun positionLiquidLens(centerY: Float, w: Float, h: Float, dynScaleX: Float = 1f, dynScaleY: Float = 1f) {
+    private fun positionLiquidLens(centerPos: Float, w: Float, h: Float, dynScaleX: Float = 1f, dynScaleY: Float = 1f) {
         val base = liquidLensBaseSizePx.toFloat().coerceAtLeast(1f)
-        val clampedW = min(w, BvTheme.dpF(54f)).coerceAtLeast(BvTheme.dpF(40f))
-        val clampedH = h.coerceAtLeast(BvTheme.dpF(40f))
+        val maxW = if (scrubHorizontalAxis) BvTheme.dpF(84f) else BvTheme.dpF(54f)
+        val maxH = if (scrubHorizontalAxis) BvTheme.dpF(52f) else Float.MAX_VALUE
+        val clampedW = min(w, maxW).coerceAtLeast(BvTheme.dpF(40f))
+        val clampedH = min(h, maxH).coerceAtLeast(BvTheme.dpF(40f))
         liquidLensScaleX = (clampedW / base) * dynScaleX
         liquidLensScaleY = (clampedH / base) * dynScaleY
-        val cx = (width - paddingLeft - paddingRight) * 0.5f
-        liquidLensView.translationX = cx - base * 0.5f
-        liquidLensView.translationY = centerY - paddingTop - base * 0.5f
+        if (scrubHorizontalAxis) {
+            val cy = (height - paddingTop - paddingBottom) * 0.5f
+            liquidLensView.translationX = centerPos - paddingLeft - base * 0.5f
+            liquidLensView.translationY = cy - base * 0.5f
+        } else {
+            val cx = (width - paddingLeft - paddingRight) * 0.5f
+            liquidLensView.translationX = cx - base * 0.5f
+            liquidLensView.translationY = centerPos - paddingTop - base * 0.5f
+        }
         liquidLensView.scaleX = liquidLensScaleX
         liquidLensView.scaleY = liquidLensScaleY
     }
@@ -1201,94 +1561,129 @@ class DockView(
         Choreographer.getInstance().removeFrameCallback(scrubLensFrameCallback)
     }
 
-    private fun beginQuickScrubSession(rawY: Float) {
-        scrubSessionToken++
+    private fun safeCoerceScrubPos(localPos: Float, firstMid: Float, lastMid: Float, pad: Float): Float {
+        val lo = min(firstMid, lastMid) - pad
+        val hi = max(lo, max(firstMid, lastMid) + pad)
+        return localPos.coerceIn(lo, hi)
+    }
+
+    private fun beginQuickScrubSession(rawX: Float, rawY: Float) {
+        val token = ++scrubSessionToken
+        scrubHorizontalAxis = resolvedEdge.isHorizontal
         scrubRestoresCapsule = isCapsuleMode
         scrubRestoresExpanded = isExpanded
         isScrubbing = true
         scrubVisualActive = true
+        scrubLayoutReady = false
+        scrubPendingRawX = rawX
+        scrubPendingRawY = rawY
         lastScrubHoveredTarget = null
         lastScrubActiveState = null
         lastLensHoveredColorState = null
         lensSmoothVelDp = 0f
 
-        // Pop Dock out vertically at 60dp collapsed icon-only rail & trigger frozen capture in host
+        // Pop Dock out (60dp vertical rail or full horizontal bar) & trigger frozen capture in host
         syncLiveBlurForState()
-        rebuildDockContentLayout(horizontal = false, wideHorizontal = true, animatedFastFade = false)
+        rebuildDockContentLayout(
+            horizontal = scrubHorizontalAxis,
+            wideHorizontal = if (scrubHorizontalAxis) containerWidthDp >= 500 else true,
+            animatedFastFade = false,
+        )
         dragDelegate?.onDockQuickScrubStarted(this)
 
-        post {
-            if (!isScrubbing) return@post
-            getLocationInWindow(dockWindowLoc)
-            val localY = rawY - dockWindowLoc[1]
-            lastScrubFingerY = localY
-            val hit = resolveScrubTarget(localY, null, allowAnyFrame = true)
-            if (hit.defaultSizeW <= 0f || hit.defaultSizeH <= 0f) return@post
+        val finalizeReveal = {
+            if (isScrubbing && token == scrubSessionToken && !scrubLayoutReady) {
+                getLocationInWindow(dockWindowLoc)
+                val curRawX = scrubPendingRawX
+                val curRawY = scrubPendingRawY
+                val localPos = if (scrubHorizontalAxis) curRawX - dockWindowLoc[0] else curRawY - dockWindowLoc[1]
+                val hit = resolveScrubTarget(localPos, null, allowAnyFrame = true)
+                if (hit.defaultSizeW > 0f && hit.defaultSizeH > 0f) {
+                    scrubLayoutReady = true
+                    lastScrubFingerPos = localPos
+                    val pad8 = BvTheme.dpF(8f)
+                    val lensCenterPos = safeCoerceScrubPos(localPos, hit.firstMid, hit.lastMid, pad8)
+                    val pad2 = BvTheme.dpF(2f)
+                    val lw = if (hit.target != null) hit.targetRect.width() + pad2 else hit.defaultSizeW
+                    val lh = if (hit.target != null) hit.targetRect.height() + pad2 else hit.defaultSizeH
 
-            val pad8 = BvTheme.dpF(8f)
-            val lensCenterY = localY.coerceIn(hit.firstMidY - pad8, hit.lastMidY + pad8)
-            val pad2 = BvTheme.dpF(2f)
-            val lw = if (hit.target != null) hit.targetRect.width() + pad2 else hit.defaultSizeW
-            val lh = if (hit.target != null) hit.targetRect.height() + pad2 else hit.defaultSizeH
+                    val base = liquidLensBaseSizePx.toFloat().coerceAtLeast(1f)
+                    val maxW = if (scrubHorizontalAxis) BvTheme.dpF(84f) else BvTheme.dpF(54f)
+                    val maxH = if (scrubHorizontalAxis) BvTheme.dpF(52f) else Float.MAX_VALUE
+                    lensTargetPos = lensCenterPos
+                    lensDisplayPos = lensCenterPos
+                    lensTargetW = lw
+                    lensTargetH = lh
+                    lensDisplayScaleX = min(lw, maxW).coerceAtLeast(BvTheme.dpF(40f)) / base
+                    lensDisplayScaleY = min(lh, maxH).coerceAtLeast(BvTheme.dpF(40f)) / base
+                    lastScrubLensCenterPos = lensCenterPos
+                    hoveredScrubTarget = hit.target
+                    val targetAlpha = 1.0f
+                    currentLensAlpha = targetAlpha
 
-            val base = liquidLensBaseSizePx.toFloat().coerceAtLeast(1f)
-            lensTargetY = lensCenterY
-            lensDisplayY = lensCenterY
-            lensTargetW = lw
-            lensTargetH = lh
-            lensDisplayScaleX = min(lw, BvTheme.dpF(54f)).coerceAtLeast(BvTheme.dpF(40f)) / base
-            lensDisplayScaleY = lh.coerceAtLeast(BvTheme.dpF(40f)) / base
-            lastScrubLensCenterY = lensCenterY
-            hoveredScrubTarget = hit.target
-            val targetAlpha = 1.0f
-            currentLensAlpha = targetAlpha
+                    liquidLensView.animate().setListener(null).cancel()
+                    liquidLensView.visibility = VISIBLE
+                    liquidLensView.alpha = 0f
+                    positionLiquidLens(lensCenterPos, lw, lh, dynScaleX = 0.88f, dynScaleY = 0.88f)
 
-            liquidLensView.animate().setListener(null).cancel()
-            liquidLensView.visibility = VISIBLE
-            liquidLensView.alpha = 0f
-            positionLiquidLens(lensCenterY, lw, lh, dynScaleX = 0.88f, dynScaleY = 0.88f)
-
-            if (BvTheme.reduceMotion) {
-                lensRevealAnimatorActive = false
-                liquidLensView.alpha = targetAlpha
-                positionLiquidLens(lensCenterY, lw, lh)
-                applyScrubVisuals(lensCenterY, hit.target, active = true)
-            } else {
-                lensRevealAnimatorActive = true
-                animateLensAlpha(targetAlpha, BvTheme.Motion.RELEASE_MS)
-                liquidLensView.animate()
-                    .scaleX(lensDisplayScaleX)
-                    .scaleY(lensDisplayScaleY)
-                    .setDuration(BvTheme.Motion.RELEASE_MS)
-                    .setInterpolator(PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f))
-                    .withEndAction { lensRevealAnimatorActive = false }
-                    .start()
-                applyScrubVisuals(lensCenterY, hit.target, active = true)
-                startScrubLensLoop()
+                    if (BvTheme.reduceMotion) {
+                        lensRevealAnimatorActive = false
+                        liquidLensView.alpha = targetAlpha
+                        positionLiquidLens(lensCenterPos, lw, lh)
+                        applyScrubVisuals(lensCenterPos, hit.target, active = true)
+                    } else {
+                        lensRevealAnimatorActive = true
+                        animateLensAlpha(targetAlpha, BvTheme.Motion.RELEASE_MS)
+                        liquidLensView.animate()
+                            .scaleX(lensDisplayScaleX)
+                            .scaleY(lensDisplayScaleY)
+                            .setDuration(BvTheme.Motion.RELEASE_MS)
+                            .setInterpolator(PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f))
+                            .withEndAction { lensRevealAnimatorActive = false }
+                            .start()
+                        applyScrubVisuals(lensCenterPos, hit.target, active = true)
+                        startScrubLensLoop()
+                    }
+                }
             }
         }
+        OneShotPreDrawListener.add(this) { finalizeReveal() }
+        post { finalizeReveal() }
     }
 
     private fun updateQuickScrubSession(rawX: Float, rawY: Float) {
         if (!isScrubbing) return
+        scrubPendingRawX = rawX
+        scrubPendingRawY = rawY
+        if (!scrubLayoutReady) return
         if (lensRevealAnimatorActive) {
             liquidLensView.animate().setListener(null).cancel()
             lensRevealAnimatorActive = false
         }
         getLocationInWindow(dockWindowLoc)
-        val localY = rawY - dockWindowLoc[1]
-        val dyPx = localY - lastScrubFingerY
-        lastScrubFingerY = localY
+        val localPos = if (scrubHorizontalAxis) rawX - dockWindowLoc[0] else rawY - dockWindowLoc[1]
+        val deltaPx = localPos - lastScrubFingerPos
+        lastScrubFingerPos = localPos
 
-        val dockLeftWin = dockWindowLoc[0].toFloat()
-        val dockRightWin = dockLeftWin + width
-        val dxOutside = when {
-            rawX < dockLeftWin -> dockLeftWin - rawX
-            rawX > dockRightWin -> rawX - dockRightWin
-            else -> 0f
+        val perpOutside = if (scrubHorizontalAxis) {
+            val dockTopWin = dockWindowLoc[1].toFloat()
+            val dockBotWin = dockTopWin + height
+            when {
+                rawY < dockTopWin -> dockTopWin - rawY
+                rawY > dockBotWin -> rawY - dockBotWin
+                else -> 0f
+            }
+        } else {
+            val dockLeftWin = dockWindowLoc[0].toFloat()
+            val dockRightWin = dockLeftWin + width
+            when {
+                rawX < dockLeftWin -> dockLeftWin - rawX
+                rawX > dockRightWin -> rawX - dockRightWin
+                else -> 0f
+            }
         }
 
-        if (dxOutside > BvTheme.dpF(180f)) {
+        if (perpOutside > BvTheme.dpF(180f)) {
             val wasHovering = hoveredScrubTarget != null || scrubVisualActive
             hoveredScrubTarget = null
             scrubVisualActive = false
@@ -1300,19 +1695,19 @@ class DockView(
                 currentLensAlpha = 0.25f
                 animateLensAlpha(0.25f, 160L)
                 if (BvTheme.reduceMotion || !lensTicking) {
-                    positionLiquidLens(lastScrubLensCenterY, base, base)
-                    applyScrubVisuals(lastScrubLensCenterY, null, active = false)
+                    positionLiquidLens(lastScrubLensCenterPos, base, base)
+                    applyScrubVisuals(lastScrubLensCenterPos, null, active = false)
                 }
             }
             return
         }
 
-        val hit = resolveScrubTarget(localY, hoveredScrubTarget, allowAnyFrame = false)
+        val hit = resolveScrubTarget(localPos, hoveredScrubTarget, allowAnyFrame = false)
         if (hit.defaultSizeW <= 0f || hit.defaultSizeH <= 0f) return
 
         val pad8 = BvTheme.dpF(8f)
-        val lensCenterY = localY.coerceIn(hit.firstMidY - pad8, hit.lastMidY + pad8)
-        lastScrubLensCenterY = lensCenterY
+        val lensCenterPos = safeCoerceScrubPos(localPos, hit.firstMid, hit.lastMid, pad8)
+        lastScrubLensCenterPos = lensCenterPos
         val wasCancelled = !scrubVisualActive
         scrubVisualActive = true
         hoveredScrubTarget = hit.target
@@ -1321,17 +1716,17 @@ class DockView(
         val lw = if (hit.target != null) hit.targetRect.width() + pad2 else hit.defaultSizeW
         val lh = if (hit.target != null) hit.targetRect.height() + pad2 else hit.defaultSizeH
 
-        lensTargetY = lensCenterY
+        lensTargetPos = lensCenterPos
         lensTargetW = lw
         lensTargetH = lh
         val dpPx = BvTheme.dpF(1f).coerceAtLeast(1f)
-        val instantVelDp = (abs(dyPx) / dpPx).coerceAtMost(24f)
+        val instantVelDp = (abs(deltaPx) / dpPx).coerceAtMost(24f)
         lensSmoothVelDp = lensSmoothVelDp * 0.72f + instantVelDp * 0.28f
 
         if (BvTheme.reduceMotion || !lensTicking) {
-            lensDisplayY = lensCenterY
-            positionLiquidLens(lensCenterY, lw, lh)
-            applyScrubVisuals(lensCenterY, hit.target, active = true)
+            lensDisplayPos = lensCenterPos
+            positionLiquidLens(lensCenterPos, lw, lh)
+            applyScrubVisuals(lensCenterPos, hit.target, active = true)
         }
 
         val targetAlpha = 1.0f
@@ -1345,6 +1740,7 @@ class DockView(
         if (!isScrubbing) return
         stopScrubLensLoop()
         val token = scrubSessionToken
+        scrubLayoutReady = false
         val picked = if (!cancelled) hoveredScrubTarget else null
         hoveredScrubTarget = null
         scrubVisualActive = false
@@ -1364,7 +1760,7 @@ class DockView(
                 selectedSection = matchedItem.spec.id
                 onSelectSection(matchedItem.spec.id)
             }
-        } else if (picked === themeWrapper) {
+        } else if (picked === themeWrapper && currentConfig.trailingMode == DockTrailingMode.THEME) {
             onToggleTheme()
         }
 
@@ -1405,7 +1801,12 @@ class DockView(
                 .start()
         }
 
-        rebuildDockContentLayout(horizontal = false, wideHorizontal = true, animatedFastFade = false)
+        val horiz = resolvedEdge.isHorizontal
+        rebuildDockContentLayout(
+            horizontal = horiz,
+            wideHorizontal = !horiz || containerWidthDp >= 500,
+            animatedFastFade = false,
+        )
         if (!BvTheme.reduceMotion && isEdgeHidden) {
             container.alpha = 1f
             edgePeekBar.alpha = 0f
@@ -1432,7 +1833,7 @@ class DockView(
             offsetDescendantRectToMyCoords(holder.root, tmpHitRect)
             if (tmpHitRect.contains(tx, ty)) return true
         }
-        if (themeWrapper.visibility == VISIBLE) {
+        if (themeWrapper.visibility == VISIBLE && currentConfig.trailingMode == DockTrailingMode.THEME) {
             tmpHitRect.set(0, 0, themeWrapper.width, themeWrapper.height)
             offsetDescendantRectToMyCoords(themeWrapper, tmpHitRect)
             if (tmpHitRect.contains(tx, ty)) return true
@@ -1451,7 +1852,7 @@ class DockView(
                 downRawY = ev.rawY
                 cancelPendingLongPress()
                 val canDragExpanded = !isEdgeHidden && !isScrubbing && (isCapsuleMode || !isTouchInsideNavButton(ev))
-                if ((isEdgeHidden && !appliedHorizontal) || canDragExpanded) {
+                if (isEdgeHidden || canDragExpanded) {
                     // iOS exact timings: 0.22s edge quick-scrub, 0.28s drag (both capsule & blank area)
                     val delayMs = if (isEdgeHidden) 220L else 280L
                     val capturedRawX = downRawX
@@ -1460,7 +1861,7 @@ class DockView(
                         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         if (isEdgeHidden) {
                             pendingModeGesture = 3
-                            beginQuickScrubSession(capturedRawY)
+                            beginQuickScrubSession(capturedRawX, capturedRawY)
                         } else {
                             pendingModeGesture = 2
                             dragDelegate?.onDockDragStarted(dockEdge, dockAlign, capturedRawX, capturedRawY)
@@ -1571,9 +1972,22 @@ class DockView(
 
         if (appliedHorizontal) {
             if (abs(dx) >= thresholdX && abs(dx) > abs(dy) * 1.1f) {
-                val wantCapsule = dx > 0f
-                if (wantCapsule != isCapsuleMode) {
-                    setCapsuleMode(wantCapsule)
+                if (!isEdgeHidden) {
+                    setCapsuleMode(!isCapsuleMode)
+                }
+                return
+            }
+            if (abs(dy) >= thresholdY && abs(dy) > abs(dx) * 1.1f) {
+                when (resolvedEdge) {
+                    DockEdge.BOTTOM -> {
+                        if (dy > 0f && !isEdgeHidden) setEdgeHidden(true)
+                        else if (dy < 0f && isEdgeHidden) setEdgeHidden(false)
+                    }
+                    DockEdge.TOP -> {
+                        if (dy < 0f && !isEdgeHidden) setEdgeHidden(true)
+                        else if (dy > 0f && isEdgeHidden) setEdgeHidden(false)
+                    }
+                    else -> {}
                 }
             }
             return
@@ -1581,10 +1995,7 @@ class DockView(
 
         if (abs(dy) >= thresholdY && abs(dy) > abs(dx) * 1.1f) {
             if (isEdgeHidden) return
-            val wantCapsule = dy > 0f
-            if (wantCapsule != isCapsuleMode) {
-                setCapsuleMode(wantCapsule)
-            }
+            setCapsuleMode(!isCapsuleMode)
             return
         }
 

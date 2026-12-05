@@ -797,6 +797,20 @@ pub extern "C" fn bili_danmaku_seek(pointer: *mut BiliDanmakuHandle, time_ms: i6
 }
 
 #[no_mangle]
+pub extern "C" fn bili_danmaku_advance(
+    pointer: *mut BiliDanmakuHandle,
+    time_ms: i64,
+    width: f64,
+    height: f64,
+    base_font: f64,
+) -> u64 {
+    let Some(handle) = danmaku_mut(pointer) else {
+        return 0;
+    };
+    handle.inner.advance_token(time_ms, width, height, base_font)
+}
+
+#[no_mangle]
 pub extern "C" fn bili_danmaku_tick(
     pointer: *mut BiliDanmakuHandle,
     time_ms: i64,
@@ -1940,6 +1954,49 @@ pub extern "C" fn bili_blur_rgba_in_place(
     };
     let slice = unsafe { std::slice::from_raw_parts_mut(pixels, byte_len) };
     if blur::blur_rgba_in_place(slice, width as usize, height as usize, radius as usize) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn bili_progressive_top_blur(
+    src_pixels: *const u8,
+    width: u32,
+    cap_height: u32,
+    dst_pixels: *mut u8,
+    zone_height: u32,
+    strength: f32,
+) -> i32 {
+    if src_pixels.is_null()
+        || dst_pixels.is_null()
+        || width < 4
+        || cap_height < 4
+        || zone_height < 2
+        || zone_height > cap_height
+    {
+        return 0;
+    }
+    let w = width as usize;
+    let ch = cap_height as usize;
+    let zh = zone_height as usize;
+    let src_len = match w.checked_mul(ch).and_then(|n| n.checked_mul(4)) {
+        Some(n) => n,
+        None => return 0,
+    };
+    let dst_len = match w.checked_mul(zh).and_then(|n| n.checked_mul(4)) {
+        Some(n) => n,
+        None => return 0,
+    };
+    let src_start = src_pixels as usize;
+    let dst_start = dst_pixels as usize;
+    if src_start < dst_start + dst_len && dst_start < src_start + src_len {
+        return 0;
+    }
+    let src_slice = unsafe { std::slice::from_raw_parts(src_pixels, src_len) };
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_pixels, dst_len) };
+    if blur::progressive_top_blur_rgba(src_slice, w, ch, dst_slice, zh, strength) {
         1
     } else {
         0

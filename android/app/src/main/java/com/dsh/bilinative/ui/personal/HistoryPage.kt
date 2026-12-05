@@ -10,12 +10,14 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
@@ -79,10 +81,11 @@ class HistoryPage(
     private val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     private val dateTimeFormatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
 
-    private val rootCol = LinearLayout(context)
+    private val rootCol = FrameLayout(context)
     private val headerHolder = BvComponents.createSubpageHeader(context, "观看历史", "", maxWidthDp = 920) {
         onBack()
     }
+    private val headerHelper = com.dsh.bilinative.ui.common.CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 0)
     private val clearAllBtn = TextView(context)
     private val gridToggleBtn = ImageView(context)
 
@@ -100,7 +103,7 @@ class HistoryPage(
     private val bodyHost = object : FrameLayout(context) {
         override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
             if (child === listWrap && toolbarHost.visibility == View.VISIBLE) {
-                val clipTop = (toolbarHost.height + toolbarHost.translationY).coerceIn(0f, height.toFloat())
+                val clipTop = (toolbarHost.bottom + toolbarHost.translationY).coerceIn(0f, height.toFloat())
                 if (clipTop > 0.5f) {
                     val save = canvas.save()
                     canvas.clipRect(0f, clipTop, width.toFloat(), height.toFloat())
@@ -142,7 +145,7 @@ class HistoryPage(
     private var lastWidthPx = 0
 
     init {
-        rootCol.orientation = LinearLayout.VERTICAL
+        isClickable = true
 
         val headerRow = (headerHolder.root as ViewGroup).getChildAt(0) as LinearLayout
         clearAllBtn.apply {
@@ -174,7 +177,21 @@ class HistoryPage(
                 marginStart = BvTheme.dp(4)
             },
         )
-        rootCol.addView(headerHolder.root, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        bodyHost.addView(listWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        bodyHost.addView(toolbarHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        rootCol.addView(bodyHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        rootCol.addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachRecyclerView(
+            recyclerView = recycler,
+            applyAutoTopPadding = false,
+            onCollapseChanged = { offset ->
+                if (!toolbarCollapsed) {
+                    toolbarHost.translationY = -offset
+                    bodyHost.invalidate()
+                }
+            },
+        ) { updateListPadding() }
+        addView(rootCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // Responsive collapsible toolbar
         filterBar.setTitles(listOf("全部", "继续观看", "已看完"))
@@ -234,7 +251,7 @@ class HistoryPage(
                 toolbarHeightPx = h
                 updateListPadding()
                 if (toolbarCollapsed) {
-                    toolbarHost.translationY = -h.toFloat()
+                    toolbarHost.translationY = -(h + headerHelper.desiredTopPaddingPx()).toFloat()
                     bodyHost.invalidate()
                 }
             }
@@ -250,8 +267,13 @@ class HistoryPage(
         recycler.apply {
             layoutManager = gridLayoutManager
             adapter = adapterRef()
-            itemAnimator = null
+            itemAnimator = DefaultItemAnimator().apply {
+                supportsChangeAnimations = false
+                removeDuration = 220L
+                moveDuration = 240L
+            }
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addItemDecoration(spacingDecoration)
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
@@ -290,10 +312,7 @@ class HistoryPage(
             swipeRefresh,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL),
         )
-        bodyHost.addView(listWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        bodyHost.addView(toolbarHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
-        rootCol.addView(bodyHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        addView(rootCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        // Attached into rootCol above headerHolder.root
 
         val d = resources.displayMetrics.density
         updateResponsiveLayout(resources.configuration.screenWidthDp.toFloat())
@@ -321,15 +340,22 @@ class HistoryPage(
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && w != lastWidthPx) {
             lastWidthPx = w
+            headerHelper.reset()
             val d = resources.displayMetrics.density
-            updateResponsiveLayout(w / d)
+            post {
+                if (isAttachedToWindow) {
+                    updateResponsiveLayout(w / d)
+                    requestLayout()
+                }
+            }
         }
     }
 
     fun applyInsets(topPx: Int, bottomPx: Int) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
-        rootCol.setPadding(0, topPx, 0, 0)
+        val side = if (width >= BvTheme.dp(760)) BvTheme.dp(BvTheme.Layout.EDGE_WIDE) else BvTheme.dp(BvTheme.Layout.EDGE_COMPACT)
+        headerHolder.root.setPadding(side, topPx + BvTheme.dp(8), side, BvTheme.dp(4))
         updateListPadding()
     }
 
@@ -343,7 +369,14 @@ class HistoryPage(
         val d = resources.displayMetrics.density
         val wDp = if (width > 0) width / d else resources.configuration.screenWidthDp.toFloat()
         val edge = BvTheme.dp(if (wDp < 460f) BvTheme.Layout.EDGE_COMPACT else BvTheme.Layout.EDGE_WIDE)
-        val topPad = effectiveToolbarHeightPx() + BvTheme.dp(10)
+        val headerH = headerHelper.desiredTopPaddingPx().coerceAtLeast(topInsetPx + BvTheme.dp(56))
+        (toolbarHost.layoutParams as? LayoutParams)?.let { lp ->
+            if (lp.topMargin != headerH) {
+                lp.topMargin = headerH
+                toolbarHost.layoutParams = lp
+            }
+        }
+        val topPad = headerH + effectiveToolbarHeightPx() + BvTheme.dp(10)
         recycler.setPadding(edge, topPad, edge, bottomInsetPx + BvTheme.dp(24))
         swipeRefresh.setProgressViewOffset(false, topPad, topPad + BvTheme.dp(48))
     }
@@ -374,9 +407,16 @@ class HistoryPage(
         gridLayoutManager.spanCount = spanCountForMode(widthDp)
         spacingDecoration.cols = gridLayoutManager.spanCount
         spacingDecoration.gridMode = gridMode
+        val cols = gridLayoutManager.spanCount.coerceAtLeast(1)
+        val usableW = (cappedW - edge * 2 - BvTheme.dp(BvTheme.Layout.GRID_GAP) * (cols - 1)).coerceAtLeast(160)
+        expectedCoverW = usableW / cols
+        expectedCoverH = (expectedCoverW * 9f / 16f).toInt().coerceAtLeast(90)
         updateListPadding()
         recycler.invalidateItemDecorations()
     }
+
+    private var expectedCoverW = 0
+    private var expectedCoverH = 0
 
     private fun rebuildToolbarRows() {
         toolbarInner.removeAllViews()
@@ -419,8 +459,9 @@ class HistoryPage(
             toolbarHost.visibility = View.GONE
             return
         }
+        val headerBase = headerHelper.desiredTopPaddingPx()
         val h = effectiveToolbarHeightPx().coerceAtLeast(1)
-        val ty = if (collapsed) -h.toFloat() else 0f
+        val ty = if (collapsed) -(h + headerBase).toFloat() else -headerHelper.currentCollapseOffset()
         val alpha = if (collapsed) 0f else 1f
         toolbarHost.animate().setListener(null).setUpdateListener(null).cancel()
         if (!collapsed) {
@@ -472,6 +513,11 @@ class HistoryPage(
         updateGridToggleIcon()
         recycler.invalidateItemDecorations()
         adapter.notifyDataSetChanged()
+        if (!BvTheme.reduceMotion && recycler.isAttachedToWindow) {
+            recycler.animate().cancel()
+            recycler.alpha = 0.35f
+            recycler.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        }
     }
 
     private fun updateGridToggleIcon() {
@@ -639,8 +685,22 @@ class HistoryPage(
             val resp = BvHttpClient.rawPostResponse(BvEndpoints.HISTORY_DELETE, form).getOrNull()
             val ok = resp?.let { BiliModels.parseActionResult(BiliCore.parseActionResult(it.body)).ok } == true
             if (ok) {
+                val removedIdx = rows.indexOfFirst { it is Row.Entry && it.item.video.bvid == item.video.bvid && it.item.viewedAt == item.viewedAt }
                 rawItems.removeAll { it.video.bvid == item.video.bvid && it.viewedAt == item.viewedAt }
-                rebuildGroupedRows()
+                if (removedIdx >= 0) {
+                    val prevIsHeader = rows.getOrNull(removedIdx - 1) is Row.Header
+                    val nextIsNotEntry = rows.getOrNull(removedIdx + 1) !is Row.Entry
+                    rows.removeAt(removedIdx)
+                    adapter.notifyItemRemoved(removedIdx)
+                    if (prevIsHeader && nextIsNotEntry) {
+                        rows.removeAt(removedIdx - 1)
+                        adapter.notifyItemRemoved(removedIdx - 1)
+                    }
+                    updateHeaderState()
+                    if (rows.isEmpty()) rebuildGroupedRows()
+                } else {
+                    rebuildGroupedRows()
+                }
                 BvComponents.showToast(this@HistoryPage, "已删除记录")
             } else {
                 adapter.notifyDataSetChanged()
@@ -684,8 +744,7 @@ class HistoryPage(
     }
 
     private fun applyTheme() {
-        val bg = if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT else BvTheme.color(ColorRole.Background)
-        setBackgroundColor(bg)
+        BvBackgroundManager.applyOpaquePageBackdrop(this)
         BvComponents.applySubpageHeaderTheme(headerHolder)
         clearAllBtn.background = GradientDrawable().apply {
             cornerRadius = BvTheme.dpF(16f)
@@ -777,13 +836,18 @@ class HistoryPage(
                         else -> -1f
                     }
                     if (holder.itemViewType == 2) {
-                        (holder.itemView as VideoCardView).bind(
+                        val card = holder.itemView as VideoCardView
+                        if (expectedCoverW > 0 && expectedCoverH > 0) {
+                            card.setExpectedCoverSize(expectedCoverW, expectedCoverH)
+                        }
+                        card.bind(
                             item = item.video,
                             mode = VideoCardView.DisplayMode.HISTORY,
                             datePillText = if (completed) "已看完" else "",
                             progressFraction = frac,
                             onClick = onOpenVideo,
-                            onRemove = { _ -> confirmDeleteSingle(item) },
+                            onRemove = null,
+                            onLongPress = { _ -> confirmDeleteSingle(item) },
                         )
                     } else {
                         val timeStr = if (item.viewedAt > 0L) dateTimeFormatter.format(Date(item.viewedAt * 1000L)) else ""
@@ -799,10 +863,10 @@ class HistoryPage(
                             durationSeconds = duration,
                             showProgress = completed || (item.progress > 0L && duration > 0L),
                             completed = completed,
-                            primaryActionTitle = "▶ 播放",
+                            primaryActionTitle = "",
                             onRowClick = { onOpenVideo(item.video) },
-                            onPrimaryAction = { onOpenVideo(item.video) },
-                            onRemove = { confirmDeleteSingle(item) },
+                            onRemove = null,
+                            onLongPress = { confirmDeleteSingle(item) },
                         )
                     }
                 }

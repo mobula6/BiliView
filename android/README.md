@@ -29,13 +29,15 @@ BILI_AUTOMATION=0 tools/build_android.sh release
 
 Outputs are collected in `artifacts/android/` with SHA-256 sums in `artifacts/android/SHA256SUMS.txt`.
 
-## Verified Release Artifacts & MatePad 10.4 Benchmarks (`1.1.0`)
+## Verified Release Artifacts & Device Benchmarks (`1.1.1`)
 
-- **Static & Unit Gates**: `check_design.py`, `check_design_android.py`, `cargo test --offline` (`161 passed; 0 failed`), `./gradlew :app:testDebugUnitTest :app:lintDebug` all pass.
-- **Release APKs (`BILI_AUTOMATION=0`)**:
-  - `BiliView-1.1.0-android-release-universal.apk`: `3,317,697` B (`3.2M`, SHA-256 `c87fb89985f51a54e7d65816bb40790602d7e327d789d167588ea9ae21baaa3c`)
-  - `BiliView-1.1.0-android-release-arm64-v8a.apk`: `2,731,588` B (`2.6M`, SHA-256 `e9da77eed1a6732feb2061e3874792d1517aae8a27dd5bdaf29d9819cba4fcaa`)
-  - `BiliView-1.1.0-android-release-armeabi-v7a.apk`: `2,482,038` B (`2.4M`, SHA-256 `df165fb0b280af0035d007e2c319e2ea093270a8677c3c4a819eb075774b06d0`)
-- **Huawei MatePad 10.4 (`BAH3-W09` / Android 10 API 29 / `2000×1200`)**:
-  - Cold-start smoke test on production `arm64-v8a` `v1.1.0` APK passes with `0` `AndroidRuntime:E` crashes; earlier `1.0.0` baseline benchmarks (`642 ms` cold start, `0.00%` idle jank, `3.01%` 60fps danmaku jank) remain representative of the shared rendering pipeline.
-  - Unverified on device: physical touch/pinch/wheel drag feel, speaker/headphone audio output, manual drag-to-center snap deadzone test, and real account write operations.
+- **Static & Unit Gates**: `check_design.py`, `check_design_android.py`, `cargo test --offline` (`174 passed; 0 failed`), `./gradlew :app:testDebugUnitTest :app:lintDebug` all pass.
+- **Release APKs (`BILI_AUTOMATION=0`, `versionCode = 3`)**:
+  - `BiliView-1.1.1-android-release-universal.apk`: `3,416,305` B (`3.3M`, SHA-256 `4fa6597a28f0c9b2cef38dcfb4c2bb0891088476f2ee0cf063f2a862f51f4f16`)
+  - `BiliView-1.1.1-android-release-arm64-v8a.apk`: `2,821,484` B (`2.7M`, SHA-256 `bc324441eda0b497edb6cfde3c727f6670c833436b0ce8465b47fa3a84aecdd5`)
+  - `BiliView-1.1.1-android-release-armeabi-v7a.apk`: `2,564,262` B (`2.4M`, SHA-256 `3dedf59bbe440e3b088b95ba4f79c8012fccb548aa2871824ccbeb4efe3e1c81`)
+- **LG V20 (`Snapdragon 820` / Android 11 API 30 / `1440×2560` 80Hz) & Huawei MatePad 10.4 Baseline**:
+  - Verified live on LG V20 immediately prior to the final `1.1.1` version-code bump (identical Kotlin/Rust code; only `versionCode = 3` / `versionName = "1.1.1"` changed in packaging):
+  - Home scroll steady-state `gfxinfo` / `framestats` with pure progressive top Gaussian blur (`80Hz`, `12.5ms` budget): UI Thread `p50 = 2.98ms`, RenderThread `IssueDraw p50 = 3.97ms`, `WorkTotal p50 = 9.20ms` (`p95 = 12.03ms`, `50th = 9ms`, `95th = 12ms`, `0` missed vsyncs).
+  - Verified live via ADB screenshots & playback telemetry: phone portrait/landscape auto-fullscreen and upright return, 3-layer buffer progress bar + `"加载中..."` indicator, smooth `2x` danmaku PLL sync (`0` dropped video frames on 1080P AVC playback), and `30fps` real-time `PixelCopy` fullscreen comments blur.
+  - Unverified on device: `1.1.1` re-packaged APK installation (LG V20 disconnected before final version bump), physical finger touch/swipe feel, speaker/headphone audio output, manual Dock drag-to-center deadzone feel, and real account write operations.

@@ -25,6 +25,7 @@ import com.dsh.bilinative.theme.BvTheme.TextRole
 import com.dsh.bilinative.ui.common.BvComponents
 import com.dsh.bilinative.ui.common.BvDialog
 import com.dsh.bilinative.ui.common.BvSwitchView
+import com.dsh.bilinative.ui.common.MaxWidthFrameLayout
 import com.dsh.bilinative.ui.common.PanelContentView
 import com.dsh.bilinative.ui.common.PopInterceptable
 import com.dsh.bilinative.ui.common.SubpageHeaderHolder
@@ -97,7 +98,7 @@ class DiagnosticsPage(
         )
         rootCol.addView(headerHolder.root)
 
-        val bodyWrap = FrameLayout(context).apply {
+        val bodyWrap = MaxWidthFrameLayout(context, MAX_WIDTH_DP).apply {
             layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
         }
         contentCol.apply {
@@ -141,7 +142,9 @@ class DiagnosticsPage(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0) updateResponsiveWidth(w)
+        if (w > 0 && w != oldw) {
+            post { if (isAttachedToWindow) updateResponsiveWidth(w) }
+        }
     }
 
     override fun onPanelThemeChanged() {
@@ -288,7 +291,7 @@ class DiagnosticsPage(
             setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S16), dp(BvTheme.Space.S16), dp(BvTheme.Space.S16))
         }
         logScroll.apply {
-            isVerticalScrollBarEnabled = true
+            isVerticalScrollBarEnabled = false
             setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> userInteractingScroll = true
@@ -393,13 +396,7 @@ class DiagnosticsPage(
         if (widthPx <= 0) return
         val side = if (widthPx < dp(420)) dp(BvTheme.Layout.EDGE_COMPACT) else dp(BvTheme.Layout.EDGE_WIDE)
         headerHolder.root.setPadding(side, topInsetPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
-        val targetW = minOf(dp(MAX_WIDTH_DP), (widthPx - side * 2).coerceAtLeast(dp(260)))
-        (contentCol.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            lp.width = targetW
-            lp.topMargin = dp(BvTheme.Space.S8)
-            lp.bottomMargin = bottomInsetPx + dp(BvTheme.Space.S20)
-            contentCol.layoutParams = lp
-        }
+        contentCol.setPadding(side, dp(BvTheme.Space.S8), side, bottomInsetPx + dp(BvTheme.Space.S20))
     }
 
     private fun applyTheme() {

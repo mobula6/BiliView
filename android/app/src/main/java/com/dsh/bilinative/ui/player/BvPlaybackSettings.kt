@@ -18,6 +18,10 @@ object BvPlaybackSettings {
         fun onDockExpandedChanged(expanded: Boolean)
     }
 
+    fun interface GridColumnsListener {
+        fun onGridColumnsChanged()
+    }
+
     private const val PREF_NAME = "biliview_prefs"
     private const val KEY_BG_PLAY = "BiliViewBackgroundPlayEnabled"
     private const val KEY_DM_ENABLED = "BiliViewDanmakuEnabled"
@@ -33,9 +37,12 @@ object BvPlaybackSettings {
     private const val KEY_LOUDNESS_MODE = "BiliViewLoudnessMode"
     private const val KEY_POWER_SAVER = "BiliViewPowerSaverMode"
     private const val KEY_DOCK_EXPANDED = "BNDockExpanded"
+    private const val KEY_HOME_GRID_COLS = "BNHomeGridColumns"
+    private const val KEY_DYNAMIC_GRID_COLS = "BNDynamicGridColumns"
 
     private var prefs: SharedPreferences? = null
     private val dockExpandedListeners = CopyOnWriteArraySet<DockExpandedListener>()
+    private val gridColumnsListeners = CopyOnWriteArraySet<GridColumnsListener>()
 
     fun init(context: Context) {
         if (prefs == null) {
@@ -181,6 +188,38 @@ object BvPlaybackSettings {
         set(value) {
             prefs?.edit()?.putBoolean(KEY_POWER_SAVER, value)?.apply()
         }
+
+    /** 0 = 默认自适应, 1 = 单列 (全局), 2 = 双列 (全局) */
+    var homeGridColumns: Int
+        get() = (prefs?.getInt(KEY_HOME_GRID_COLS, 0) ?: 0).coerceIn(0, 2)
+        set(value) {
+            val next = value.coerceIn(0, 2)
+            if (homeGridColumns == next) return
+            prefs?.edit()?.putInt(KEY_HOME_GRID_COLS, next)?.apply()
+            for (listener in gridColumnsListeners) {
+                listener.onGridColumnsChanged()
+            }
+        }
+
+    /** 0 = 默认自适应, 1 = 单列 (全局), 2 = 双列 (全局) */
+    var dynamicGridColumns: Int
+        get() = (prefs?.getInt(KEY_DYNAMIC_GRID_COLS, 0) ?: 0).coerceIn(0, 2)
+        set(value) {
+            val next = value.coerceIn(0, 2)
+            if (dynamicGridColumns == next) return
+            prefs?.edit()?.putInt(KEY_DYNAMIC_GRID_COLS, next)?.apply()
+            for (listener in gridColumnsListeners) {
+                listener.onGridColumnsChanged()
+            }
+        }
+
+    fun addGridColumnsListener(listener: GridColumnsListener) {
+        gridColumnsListeners.add(listener)
+    }
+
+    fun removeGridColumnsListener(listener: GridColumnsListener) {
+        gridColumnsListeners.remove(listener)
+    }
 
     fun buildDanmakuConfigJson(): String {
         return JSONObject().apply {

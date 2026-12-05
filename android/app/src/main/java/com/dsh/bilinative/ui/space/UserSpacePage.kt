@@ -268,7 +268,12 @@ class UserSpacePage(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && (w != oldw || h != oldh)) {
-            layoutAllRegions()
+            post {
+                if (isAttachedToWindow) {
+                    layoutAllRegions()
+                    requestLayout()
+                }
+            }
         }
     }
 
@@ -324,6 +329,7 @@ class UserSpacePage(
         inlineExpandedFullscreen = expanded
         updateExpandButtonIcon()
         profile?.let { updateStatsLabel(it) }
+        applyTheme()
         layoutAllRegions()
     }
 
@@ -768,6 +774,7 @@ class UserSpacePage(
             layoutManager = videosGrid
             adapter = videosAdapter
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             setPadding(dp(10), dp(4), dp(10), dp(24))
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
@@ -812,6 +819,7 @@ class UserSpacePage(
             layoutManager = dynLm
             adapter = dynamicsAdapter
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             setPadding(dp(12), dp(4), dp(12), dp(24))
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
@@ -1083,6 +1091,9 @@ class UserSpacePage(
         disclosureBox.setPadding(statsX, dp(4), padX, dp(10))
     }
 
+    private var expectedCoverW = 0
+    private var expectedCoverH = 0
+
     private fun updateVideoSpanCount(colWidthPx: Int) {
         val wDp = (colWidthPx / resources.displayMetrics.density).roundToInt()
         val spans = when {
@@ -1091,6 +1102,11 @@ class UserSpacePage(
             wDp < 840 -> 3
             else -> 4
         }
+        val padPx = dp(10) * 2
+        val marginPerCard = dp(12) * spans
+        val usableW = (colWidthPx - padPx - marginPerCard).coerceAtLeast(160)
+        expectedCoverW = usableW / spans
+        expectedCoverH = (expectedCoverW * 9f / 16f).toInt().coerceAtLeast(90)
         if (videosGrid.spanCount != spans) {
             videosGrid.spanCount = spans
         }
@@ -1504,21 +1520,18 @@ class UserSpacePage(
         val dark = darkGlassOverride && inlineMode && !inlineExpandedFullscreen
         val effectiveDark = BvTheme.isDark || dark
         val inlineSurface = inlineMode && !inlineExpandedFullscreen
-        val hasWall = !inlineMode && BvBackgroundManager.hasWallpaper()
-        setBackgroundColor(
-            when {
-                dark -> Color.TRANSPARENT
-                inlineSurface -> BvTheme.color(ColorRole.Surface)
-                hasWall -> Color.TRANSPARENT
-                else -> BvTheme.color(ColorRole.Background)
-            }
-        )
+        val fullHasWall = (!inlineMode || inlineExpandedFullscreen) && BvBackgroundManager.hasWallpaper()
+        when {
+            dark -> setBackgroundColor(Color.TRANSPARENT)
+            inlineSurface -> setBackgroundColor(BvTheme.color(ColorRole.Surface))
+            else -> BvBackgroundManager.applyOpaquePageBackdrop(this)
+        }
 
         if (dark) {
             profileCard.setBackgroundColor(Color.TRANSPARENT)
         } else if (inlineSurface) {
             profileCard.setBackgroundColor(BvTheme.color(ColorRole.Surface))
-        } else if (!inlineMode && BvBackgroundManager.hasWallpaper()) {
+        } else if (fullHasWall) {
             profileCard.setBackgroundColor(Color.TRANSPARENT)
         } else {
             profileCard.setBackgroundColor(BvTheme.color(ColorRole.Background))
@@ -1597,7 +1610,7 @@ class UserSpacePage(
             when {
                 dark -> Color.TRANSPARENT
                 inlineSurface -> BvTheme.color(ColorRole.Surface)
-                !inlineMode && BvBackgroundManager.hasWallpaper() -> Color.TRANSPARENT
+                (!inlineMode || inlineExpandedFullscreen) && BvBackgroundManager.hasWallpaper() -> Color.TRANSPARENT
                 else -> BvTheme.color(ColorRole.Background)
             }
         )
@@ -1646,6 +1659,9 @@ class UserSpacePage(
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             if (position == 0) return
             val card = holder.itemView as VideoCardView
+            if (expectedCoverW > 0 && expectedCoverH > 0) {
+                card.setExpectedCoverSize(expectedCoverW, expectedCoverH)
+            }
             card.setDarkGlassOverride(darkGlassOverride && inlineMode && !inlineExpandedFullscreen)
             card.bind(videos[position - 1], onOpenVideo)
             card.applyTheme()

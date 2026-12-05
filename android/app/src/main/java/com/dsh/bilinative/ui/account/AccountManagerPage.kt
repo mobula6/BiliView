@@ -23,6 +23,8 @@ import com.dsh.bilinative.theme.BvTheme.ColorRole
 import com.dsh.bilinative.theme.BvTheme.TextRole
 import com.dsh.bilinative.ui.common.BvComponents
 import com.dsh.bilinative.ui.common.BvDialog
+import com.dsh.bilinative.ui.common.CollapsibleHeaderHelper
+import com.dsh.bilinative.ui.common.MaxWidthFrameLayout
 import com.dsh.bilinative.ui.common.PanelContentView
 import com.dsh.bilinative.ui.common.PopInterceptable
 import com.dsh.bilinative.ui.common.SubpageHeaderHolder
@@ -51,6 +53,7 @@ class AccountManagerPage(
     }
 
     private val headerHolder: SubpageHeaderHolder
+    private val headerHelper: CollapsibleHeaderHelper
     private val scrollView = ScrollView(context)
     private val contentCol = LinearLayout(context)
     private val onePx = maxOf(1, (resources.displayMetrics.density).toInt().coerceAtLeast(1) / 2).coerceAtLeast(1)
@@ -60,11 +63,6 @@ class AccountManagerPage(
 
     init {
         isClickable = true
-        val rootCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-
         headerHolder = BvComponents.createSubpageHeader(
             context = context,
             title = "双账号管理",
@@ -72,14 +70,15 @@ class AccountManagerPage(
             maxWidthDp = MAX_WIDTH_DP,
             onBack = onBack,
         )
-        rootCol.addView(headerHolder.root)
+        headerHelper = CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 4)
 
         scrollView.apply {
-            isVerticalScrollBarEnabled = true
+            isVerticalScrollBarEnabled = false
+            isFillViewport = true
             clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
-        val scrollWrap = FrameLayout(context)
+        val scrollWrap = MaxWidthFrameLayout(context, MAX_WIDTH_DP)
         contentCol.apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
@@ -90,8 +89,9 @@ class AccountManagerPage(
         }
         scrollWrap.addView(contentCol)
         scrollView.addView(scrollWrap)
-        rootCol.addView(scrollView)
-        addView(rootCol)
+        addView(scrollView)
+        addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachScrollView(scrollView)
 
         applyTheme()
         rebuildContent(AccountSession.snapshot())
@@ -116,7 +116,10 @@ class AccountManagerPage(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0) updateResponsiveWidth(w)
+        if (w > 0 && w != oldw) {
+            headerHelper.reset()
+            post { if (isAttachedToWindow) updateResponsiveWidth(w) }
+        }
     }
 
     override fun onPanelThemeChanged() {
@@ -629,21 +632,11 @@ class AccountManagerPage(
         if (widthPx <= 0) return
         val side = if (widthPx < dp(420)) dp(BvTheme.Layout.EDGE_COMPACT) else dp(BvTheme.Layout.EDGE_WIDE)
         headerHolder.root.setPadding(side, topInsetPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
-        scrollView.setPadding(side, dp(BvTheme.Space.S4), side, bottomInsetPx + dp(BvTheme.Space.S24))
-        val targetW = minOf(dp(MAX_WIDTH_DP), (widthPx - side * 2).coerceAtLeast(dp(260)))
-        (contentCol.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.width != targetW) {
-                lp.width = targetW
-                contentCol.layoutParams = lp
-            }
-        }
+        scrollView.setPadding(side, headerHelper.desiredTopPaddingPx(), side, bottomInsetPx + dp(BvTheme.Space.S24))
     }
 
     private fun applyTheme() {
-        setBackgroundColor(
-            if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT
-            else BvTheme.color(ColorRole.Background)
-        )
+        BvBackgroundManager.applyOpaquePageBackdrop(this)
         BvComponents.applySubpageHeaderTheme(headerHolder)
     }
 

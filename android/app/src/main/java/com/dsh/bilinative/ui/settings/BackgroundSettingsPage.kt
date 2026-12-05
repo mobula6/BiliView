@@ -11,6 +11,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.graphics.ColorUtils
 import com.dsh.bilinative.R
 import com.dsh.bilinative.theme.BvBackgroundManager
 import com.dsh.bilinative.theme.BvTheme
@@ -19,6 +20,8 @@ import com.dsh.bilinative.theme.BvTheme.TextRole
 import com.dsh.bilinative.ui.common.BvComponents
 import com.dsh.bilinative.ui.common.BvSliderView
 import com.dsh.bilinative.ui.common.BvSwitchView
+import com.dsh.bilinative.ui.common.CollapsibleHeaderHelper
+import com.dsh.bilinative.ui.common.MaxWidthFrameLayout
 import com.dsh.bilinative.ui.common.PanelContentView
 import com.dsh.bilinative.ui.common.SubpageHeaderHolder
 import kotlin.math.roundToInt
@@ -145,7 +148,7 @@ class BackgroundSettingsPage(
                 placeholderIcon.visibility = VISIBLE
                 placeholderIcon.setColorFilter(BvTheme.color(ColorRole.TextSecondary))
             } else {
-                val bmp = BvBackgroundManager.previewThumbnailForMode(context, spec.mode)
+                val bmp = BvBackgroundManager.cachedThumbnailForMode(spec.mode)
                 if (bmp != null) {
                     thumbImage.setImageBitmap(bmp)
                     thumbImage.visibility = VISIBLE
@@ -178,11 +181,13 @@ class BackgroundSettingsPage(
     }
 
     private val headerHolder: SubpageHeaderHolder
+    private val headerHelper: CollapsibleHeaderHelper
     private val scrollView = ScrollView(context)
     private val contentCol = LinearLayout(context)
 
     private val previewCard = FrameLayout(context)
     private val previewImage = ImageView(context)
+    private val previewVeilOverlay = View(context)
     private val previewDockPill = FrameLayout(context)
     private val previewDockDot = View(context)
     private val previewMiniCards = ArrayList<LinearLayout>()
@@ -213,13 +218,22 @@ class BackgroundSettingsPage(
     private var topInsetPx = 0
     private var bottomInsetPx = 0
     private var isUpdatingControls = false
+    private var hasDimCommitPending = false
+    private var selfCommittingDim = false
+    private var attachedOnce = false
+    private val commitDimRunnable = Runnable {
+        if (!hasDimCommitPending) return@Runnable
+        hasDimCommitPending = false
+        selfCommittingDim = true
+        try {
+            BvBackgroundManager.commitDimLevel(BvBackgroundManager.dimLevel)
+        } finally {
+            selfCommittingDim = false
+        }
+    }
 
     init {
-        val rootCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-
+        isClickable = true
         headerHolder = BvComponents.createSubpageHeader(
             context = context,
             title = "自定义背景",
@@ -227,25 +241,22 @@ class BackgroundSettingsPage(
             maxWidthDp = MAX_CONTENT_WIDTH_DP,
             onBack = onBack,
         )
-        rootCol.addView(headerHolder.root)
+        headerHelper = CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 4)
 
         scrollView.apply {
-            isVerticalScrollBarEnabled = true
+            isVerticalScrollBarEnabled = false
+            isFillViewport = true
             clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
-        val scrollWrapper = FrameLayout(context)
+        val scrollWrapper = MaxWidthFrameLayout(context, MAX_CONTENT_WIDTH_DP)
         contentCol.apply {
             orientation = LinearLayout.VERTICAL
-            val wPx = minOf(
-                resources.displayMetrics.widthPixels,
-                dp(MAX_CONTENT_WIDTH_DP)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL
             )
-            layoutParams = FrameLayout.LayoutParams(wPx, LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
         }
 
         buildPreviewCard()
@@ -257,22 +268,42 @@ class BackgroundSettingsPage(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ))
-        rootCol.addView(scrollView)
-        addView(rootCol)
+        addView(scrollView)
+        addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachScrollView(scrollView)
 
+        BvBackgroundManager.prewarmAsync(context)
+        prewarmThumbnailsIntoTiles()
         applyTheme()
         syncFromManager()
+    }
+
+    private fun prewarmThumbnailsIntoTiles() {
+        BvBackgroundManager.prewarmThumbnailsAsync(context) {
+            if (!isAttachedToWindow) return@prewarmThumbnailsAsync
+            val mode = BvBackgroundManager.mode
+            presetTiles.forEach { it.applyState(it.spec.mode == mode) }
+        }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         BvTheme.addListener(this)
         BvBackgroundManager.addListener(this)
-        applyTheme()
-        syncFromManager()
+        prewarmThumbnailsIntoTiles()
+        if (attachedOnce) {
+            applyTheme()
+            syncFromManager()
+        }
+        attachedOnce = true
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(commitDimRunnable)
+        if (hasDimCommitPending) {
+            hasDimCommitPending = false
+            BvBackgroundManager.commitDimLevel(BvBackgroundManager.dimLevel)
+        }
         BvTheme.removeListener(this)
         BvBackgroundManager.removeListener(this)
         super.onDetachedFromWindow()
@@ -284,6 +315,7 @@ class BackgroundSettingsPage(
     }
 
     override fun onBackgroundChanged() {
+        if (selfCommittingDim) return
         applyTheme()
         syncFromManager()
     }
@@ -296,29 +328,31 @@ class BackgroundSettingsPage(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && w != oldw) {
-            val edge = if (w >= dp(760)) dp(BvTheme.Layout.EDGE_WIDE) else dp(BvTheme.Layout.EDGE_COMPACT)
-            val maxPx = dp(MAX_CONTENT_WIDTH_DP)
-            val contentW = minOf(maxPx, (w - edge * 2).coerceAtLeast(dp(260)))
-            (contentCol.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                if (lp.width != contentW) {
-                    lp.width = contentW
-                    contentCol.layoutParams = lp
+            headerHelper.reset()
+            post {
+                if (isAttachedToWindow) {
+                    applyResponsiveSpacing(w)
+                    requestLayout()
                 }
             }
-            refreshPreviewBitmap(contentW)
         }
     }
 
     fun applyInsets(topPx: Int, bottomPx: Int) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
+        applyResponsiveSpacing(width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+    }
+
+    private fun applyResponsiveSpacing(w: Int) {
+        val edge = if (w >= dp(760)) dp(BvTheme.Layout.EDGE_WIDE) else dp(BvTheme.Layout.EDGE_COMPACT)
         headerHolder.root.setPadding(
-            dp(BvTheme.Layout.EDGE_COMPACT),
-            topPx + dp(BvTheme.Space.S12),
-            dp(BvTheme.Layout.EDGE_COMPACT),
+            edge,
+            topInsetPx + dp(BvTheme.Space.S12),
+            edge,
             dp(BvTheme.Space.S8)
         )
-        scrollView.setPadding(0, dp(BvTheme.Space.S4), 0, bottomPx + dp(BvTheme.Space.S24))
+        scrollView.setPadding(edge, headerHelper.desiredTopPaddingPx(), edge, bottomInsetPx + dp(BvTheme.Space.S24))
     }
 
     private fun buildPreviewCard() {
@@ -336,6 +370,11 @@ class BackgroundSettingsPage(
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
         previewCard.addView(previewImage)
+        previewVeilOverlay.apply {
+            visibility = GONE
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        }
+        previewCard.addView(previewVeilOverlay)
 
         val previewRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -491,7 +530,12 @@ class BackgroundSettingsPage(
             onValueChanged = { value ->
                 dimValue.text = "${(value * 100f).roundToInt()}%"
                 if (!isUpdatingControls) {
-                    BvBackgroundManager.dimLevel = value
+                    BvBackgroundManager.setDimLevelTransient(value)
+                    updatePreviewVeilAndCaption()
+                    BvBackgroundManager.applyOpaquePageBackdrop(this@BackgroundSettingsPage)
+                    removeCallbacks(commitDimRunnable)
+                    hasDimCommitPending = true
+                    postDelayed(commitDimRunnable, 120L)
                 }
             }
         }
@@ -580,36 +624,45 @@ class BackgroundSettingsPage(
         dimSlider.alpha = 1f
         blurSwitch.isEnabled = hasWall
         applyAdjustControlTint(hasWall)
+        refreshPreviewVisuals()
+        isUpdatingControls = false
+    }
 
+    private fun updatePreviewVeilAndCaption() {
+        val hasWall = BvBackgroundManager.hasWallpaper()
+        val dim = BvBackgroundManager.dimLevel
+        val blur = BvBackgroundManager.blurEnabled
         val modeTitle = BvBackgroundManager.currentModeTitle()
         previewCaption.text = if (hasWall) {
             "$modeTitle · 遮罩 ${(dim * 100f).roundToInt()}%${if (blur) " · 虚化" else ""}"
         } else {
             modeTitle
         }
-        refreshPreviewBitmap(contentCol.width.takeIf { it > 0 } ?: dp(640))
-        isUpdatingControls = false
+        if (hasWall) {
+            val veilAlpha = (BvBackgroundManager.effectiveVeilAlpha(BvTheme.isDark) * 255f).roundToInt().coerceIn(0, 255)
+            previewVeilOverlay.setBackgroundColor(ColorUtils.setAlphaComponent(BvTheme.color(ColorRole.BackgroundVeil), veilAlpha))
+            previewVeilOverlay.visibility = VISIBLE
+        } else {
+            previewVeilOverlay.visibility = GONE
+        }
     }
 
-    private fun refreshPreviewBitmap(widthPx: Int) {
+    private fun refreshPreviewVisuals() {
+        updatePreviewVeilAndCaption()
         if (!BvBackgroundManager.hasWallpaper()) {
             previewImage.setImageDrawable(null)
             return
         }
-        val bmp = BvBackgroundManager.bakePreviewBitmap(
-            context,
-            widthPx.coerceAtLeast(dp(240)),
-            dp(PREVIEW_HEIGHT_DP),
-            BvTheme.isDark
-        )
-        previewImage.setImageBitmap(bmp)
+        val bmp = BvBackgroundManager.getCachedBaseBitmap(context)
+        if (bmp != null && !bmp.isRecycled) {
+            previewImage.setImageBitmap(bmp)
+        } else {
+            previewImage.setImageDrawable(null)
+        }
     }
 
     private fun applyTheme() {
-        setBackgroundColor(
-            if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT
-            else BvTheme.color(ColorRole.Background)
-        )
+        BvBackgroundManager.applyOpaquePageBackdrop(this)
         BvComponents.applySubpageHeaderTheme(headerHolder)
 
         previewCard.background = GradientDrawable().apply {
@@ -624,7 +677,7 @@ class BackgroundSettingsPage(
             }
         }
         previewDockPill.background = GradientDrawable().apply {
-            cornerRadius = dp(11).toFloat()
+            cornerRadius = dp(BvTheme.Radius.CONTROL.toInt()).toFloat()
             setColor(BvTheme.color(ColorRole.SurfaceTranslucent))
             setStroke(1, BvTheme.color(ColorRole.CardBorder))
         }
@@ -634,7 +687,7 @@ class BackgroundSettingsPage(
         }
         previewMiniCards.forEach { card ->
             card.background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
+                cornerRadius = dp(BvTheme.Radius.CONTROL.toInt()).toFloat()
                 setColor(
                     if (BvBackgroundManager.hasWallpaper()) BvTheme.color(ColorRole.SurfaceTranslucent)
                     else BvTheme.color(ColorRole.Surface)
@@ -645,12 +698,12 @@ class BackgroundSettingsPage(
         previewMiniThumbs.forEachIndexed { idx, v ->
             val role = if (idx % 3 == 0) ColorRole.ControlFill else ColorRole.Separator
             v.background = GradientDrawable().apply {
-                cornerRadius = dp(4).toFloat()
+                cornerRadius = dp(BvTheme.Radius.MICRO.toInt()).toFloat()
                 setColor(BvTheme.color(role))
             }
         }
         previewCaption.background = GradientDrawable().apply {
-            cornerRadius = dp(10).toFloat()
+            cornerRadius = dp(BvTheme.Radius.CONTROL.toInt()).toFloat()
             setColor(BvTheme.color(ColorRole.SurfaceTranslucent))
             setStroke(1, BvTheme.color(ColorRole.CardBorder))
         }

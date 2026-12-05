@@ -113,6 +113,7 @@ class AudioDetailPage(
     }
 
     private val headerHolder: SubpageHeaderHolder
+    private val headerHelper: com.dsh.bilinative.ui.common.CollapsibleHeaderHelper
     private val scrollView = ScrollView(context)
     private val scrollContent = FrameLayout(context)
     private val cardView = LinearLayout(context)
@@ -137,11 +138,6 @@ class AudioDetailPage(
 
     init {
         isClickable = true
-        val rootCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-
         headerHolder = BvComponents.createSubpageHeader(
             context = context,
             title = "音频播放",
@@ -152,15 +148,16 @@ class AudioDetailPage(
                 onBack()
             },
         )
-        rootCol.addView(headerHolder.root)
+        headerHelper = com.dsh.bilinative.ui.common.CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 4)
 
         val stageWrap = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
 
         scrollView.apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
+            clipToPadding = false
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
 
@@ -317,8 +314,9 @@ class AudioDetailPage(
             LayoutParams.MATCH_PARENT
         ))
 
-        rootCol.addView(stageWrap)
-        addView(rootCol)
+        addView(stageWrap)
+        addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachScrollView(scrollView)
 
         applyTheme()
         updatePlayButtonState()
@@ -341,7 +339,10 @@ class AudioDetailPage(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0) updateResponsiveGeometry(w, h)
+        if (w > 0 && (w != oldw || h != oldh)) {
+            headerHelper.reset()
+            post { if (isAttachedToWindow) updateResponsiveGeometry(w, h) }
+        }
     }
 
     override fun onThemeChanged(isDark: Boolean) {
@@ -387,7 +388,7 @@ class AudioDetailPage(
         if (w <= 0) return
         val side = if (w < dp(420)) dp(BvTheme.Layout.EDGE_COMPACT) else dp(BvTheme.Layout.EDGE_WIDE)
         headerHolder.root.setPadding(side, topInsetPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
-        scrollView.setPadding(side, 0, side, bottomInsetPx)
+        scrollView.setPadding(side, headerHelper.desiredTopPaddingPx(), side, bottomInsetPx)
 
         val cardW = if (w < dp(500)) (w - dp(40)).coerceAtLeast(dp(260)) else minOf(dp(CARD_MAX_WIDTH_DP), w - side * 2)
         (cardView.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->

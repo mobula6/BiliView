@@ -79,8 +79,9 @@ object BvGlassBackdropCoordinator {
         accumulatedScrollPx += abs(deltaY)
         val thresholdPx = BvTheme.dp(2)
         if (accumulatedScrollPx < thresholdPx) return
+        val intervalMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 16L else 33L
         val now = SystemClock.uptimeMillis()
-        if (now - lastInvalidateUptime < 16L) return
+        if (now - lastInvalidateUptime < intervalMs) return
         accumulatedScrollPx = 0
         lastInvalidateUptime = now
         postVisibleUpdates(forceCapture = false)
@@ -112,6 +113,14 @@ object BvGlassBackdropCoordinator {
             if (!v.enableLiveBlur) continue
             v.resetCaptureThrottle()
             v.invalidate()
+        }
+    }
+
+    fun notifyPowerSaverChanged() {
+        accumulatedScrollPx = 0
+        for (ref in listeners) {
+            val v = ref.get() ?: continue
+            v.applyTheme()
         }
     }
 }
@@ -156,8 +165,35 @@ open class BvGlassView @JvmOverloads constructor(
     private var stagingBitmap: Bitmap? = null
     private var stagingCanvas: Canvas? = null
     private var workBitmap: Bitmap? = null
+    private var workCanvas: Canvas? = null
+    private var workShader: BitmapShader? = null
     private var displayBitmap: Bitmap? = null
+    private var displayCanvas: Canvas? = null
     private var displayShader: BitmapShader? = null
+    private val copyRectTemp = Rect()
+
+    private var surfaceCopyStageBmp: Bitmap? = null
+    private var surfaceCopyAccumBmp: Bitmap? = null
+    private var surfaceCopyAccumCanvas: Canvas? = null
+    private var surfaceCopyBufA: Bitmap? = null
+    private var surfaceCopyBufACanvas: Canvas? = null
+    private var surfaceCopyShaderA: BitmapShader? = null
+    private var surfaceCopyBufB: Bitmap? = null
+    private var surfaceCopyBufBCanvas: Canvas? = null
+    private var surfaceCopyShaderB: BitmapShader? = null
+    private var surfaceCopyUseA = true
+    private var surfaceCopyW = 0
+    private var surfaceCopyH = 0
+    @Volatile
+    private var surfaceCopyInFlight = false
+    @Volatile
+    private var hasSurfaceCopyFrame = false
+    private val surfaceBlendSrcPaint = Paint().apply {
+        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC)
+    }
+    private val surfaceBlendEmaPaint = Paint().apply {
+        alpha = 180
+    }
 
     // Captured source-space rectangle corresponding to displayBitmap (used for freeze-and-crop world mapping)
     private var dispSrcOriginX = 0f
@@ -221,15 +257,40 @@ open class BvGlassView @JvmOverloads constructor(
         releaseBackdropBuffers()
     }
 
+    private fun releaseSurfaceCopyBuffersLocked() {
+        val disp = displayBitmap
+        if (disp != null && (disp === surfaceCopyBufA || disp === surfaceCopyBufB)) {
+            displayBitmap = null
+            displayShader = null
+        }
+        surfaceCopyAccumCanvas = null
+        surfaceCopyBufACanvas = null
+        surfaceCopyBufBCanvas = null
+        surfaceCopyShaderA = null
+        surfaceCopyShaderB = null
+        surfaceCopyStageBmp?.recycle(); surfaceCopyStageBmp = null
+        surfaceCopyAccumBmp?.recycle(); surfaceCopyAccumBmp = null
+        surfaceCopyBufA?.recycle(); surfaceCopyBufA = null
+        surfaceCopyBufB?.recycle(); surfaceCopyBufB = null
+        surfaceCopyW = 0
+        surfaceCopyH = 0
+        surfaceCopyInFlight = false
+        hasSurfaceCopyFrame = false
+    }
+
     private fun releaseBackdropBuffers() {
         synchronized(bufferLock) {
             blurInFlight = false
             stagingCanvas = null
+            workCanvas = null
+            workShader = null
+            displayCanvas = null
             displayShader = null
             stagingBitmap?.recycle()
             stagingBitmap = null
             workBitmap?.recycle()
             workBitmap = null
+            releaseSurfaceCopyBuffersLocked()
             displayBitmap?.recycle()
             displayBitmap = null
             dispValidW = 0
@@ -332,8 +393,14 @@ open class BvGlassView @JvmOverloads constructor(
         }
     }
 
+    private fun shouldUseLiveBlur(): Boolean =
+        enableLiveBlur && !BvTheme.isLowRamDevice && !BvTheme.reduceTransparency && !BvPlaybackSettings.powerSaverMode
+
     private fun applyGlassSurface() {
-        val useLive = enableLiveBlur && !BvTheme.isLowRamDevice && !BvTheme.reduceTransparency
+        val useLive = shouldUseLiveBlur()
+        if (!useLive) {
+            releaseBackdropBuffers()
+        }
         tintPaint.color = BvTheme.color(if (useLive) tintRole else opaqueFallbackRole)
         applyShadowElevation()
         applyBorderStyle()
@@ -365,8 +432,13 @@ open class BvGlassView @JvmOverloads constructor(
                 stagingBitmap = newSt
                 stagingCanvas = Canvas(newSt)
                 if (!gpuPath) {
+                    workCanvas = null
+                    workShader = null
                     workBitmap?.recycle()
-                    workBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                    val newWork = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                    workBitmap = newWork
+                    workCanvas = Canvas(newWork)
+                    workShader = BitmapShader(newWork, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
                 }
             }
         }
@@ -380,7 +452,7 @@ open class BvGlassView @JvmOverloads constructor(
      * (used by fullscreen comments drawer so video blur never turns solid black).
      */
     fun captureFromSurfaceViewAsync(surfaceView: SurfaceView, targetScreenRect: Rect) {
-        if (!enableLiveBlur || BvTheme.isLowRamDevice || BvTheme.reduceTransparency) return
+        if (!shouldUseLiveBlur() || surfaceCopyInFlight || !attachedToWin) return
         if (!surfaceView.holder.surface.isValid || surfaceView.width <= 0 || surfaceView.height <= 0) return
 
         surfaceView.getLocationOnScreen(surfaceLoc)
@@ -390,32 +462,72 @@ open class BvGlassView @JvmOverloads constructor(
         val relBottom = (targetScreenRect.bottom - surfaceLoc[1]).coerceIn(0, surfaceView.height)
         if (relRight - relLeft < 8 || relBottom - relTop < 8) return
 
-        val tw = ((relRight - relLeft) / CAPTURE_DOWNSCALE_CPU).coerceIn(16, MAX_BUF_CPU_PX)
-        val th = ((relBottom - relTop) / CAPTURE_DOWNSCALE_CPU).coerceIn(16, MAX_BUF_CPU_PX)
-        val captureBmp = try {
-            Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
-        } catch (_: Throwable) {
-            return
+        val tw = ((relRight - relLeft) / 12).coerceIn(24, 96)
+        val th = ((relBottom - relTop) / 12).coerceIn(32, 160)
+        val stageBmp: Bitmap = synchronized(bufferLock) {
+            if (surfaceCopyW != tw || surfaceCopyH != th ||
+                surfaceCopyStageBmp == null || surfaceCopyStageBmp!!.isRecycled
+            ) {
+                releaseSurfaceCopyBuffersLocked()
+                try {
+                    surfaceCopyStageBmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+                    surfaceCopyAccumBmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).also {
+                        surfaceCopyAccumCanvas = Canvas(it)
+                    }
+                    surfaceCopyBufA = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).also {
+                        surfaceCopyBufACanvas = Canvas(it)
+                        surfaceCopyShaderA = BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    }
+                    surfaceCopyBufB = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).also {
+                        surfaceCopyBufBCanvas = Canvas(it)
+                        surfaceCopyShaderB = BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    }
+                    surfaceCopyW = tw
+                    surfaceCopyH = th
+                    hasSurfaceCopyFrame = false
+                } catch (_: Throwable) {
+                    releaseSurfaceCopyBuffersLocked()
+                    return
+                }
+            }
+            surfaceCopyStageBmp ?: return
         }
 
         val srcInSurface = Rect(relLeft, relTop, relRight, relBottom)
+        surfaceCopyInFlight = true
         isSurfaceCopyDisplay = true
         try {
             PixelCopy.request(
                 surfaceView,
                 srcInSurface,
-                captureBmp,
+                stageBmp,
                 { copyResult ->
-                    if (!attachedToWin || copyResult != PixelCopy.SUCCESS) {
-                        captureBmp.recycle()
-                        return@request
-                    }
                     try {
-                        BiliCore.blurBitmapInPlace(captureBmp, (blurRadiusPx * 1.4f).roundToInt())
+                        if (!attachedToWin || !isSurfaceCopyDisplay || copyResult != PixelCopy.SUCCESS) {
+                            return@request
+                        }
+                        val radius = (blurRadiusPx * 1.1f).roundToInt().coerceIn(5, 12)
+                        BiliCore.blurBitmapInPlace(stageBmp, radius)
                         synchronized(bufferLock) {
-                            displayBitmap?.recycle()
-                            displayBitmap = captureBmp
-                            displayShader = BitmapShader(captureBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                            val accCanvas = surfaceCopyAccumCanvas ?: return@synchronized
+                            val accBmp = surfaceCopyAccumBmp ?: return@synchronized
+                            if (surfaceCopyW != tw || surfaceCopyH != th || stageBmp.isRecycled || accBmp.isRecycled) {
+                                return@synchronized
+                            }
+                            accCanvas.drawBitmap(stageBmp, 0f, 0f, if (!hasSurfaceCopyFrame) surfaceBlendSrcPaint else surfaceBlendEmaPaint)
+                            hasSurfaceCopyFrame = true
+
+                            val targetBmp = if (surfaceCopyUseA) surfaceCopyBufA else surfaceCopyBufB
+                            val targetCanvas = if (surfaceCopyUseA) surfaceCopyBufACanvas else surfaceCopyBufBCanvas
+                            val targetShader = if (surfaceCopyUseA) surfaceCopyShaderA else surfaceCopyShaderB
+                            if (targetBmp == null || targetCanvas == null || targetShader == null || targetBmp.isRecycled) {
+                                return@synchronized
+                            }
+                            targetCanvas.drawBitmap(accBmp, 0f, 0f, surfaceBlendSrcPaint)
+                            surfaceCopyUseA = !surfaceCopyUseA
+
+                            displayBitmap = targetBmp
+                            displayShader = targetShader
                             dispValidW = tw
                             dispValidH = th
                             dispSrcOriginX = 0f
@@ -426,18 +538,21 @@ open class BvGlassView @JvmOverloads constructor(
                         }
                         postInvalidateOnAnimation()
                     } catch (_: Throwable) {
-                        captureBmp.recycle()
+                    } finally {
+                        surfaceCopyInFlight = false
                     }
                 },
                 BvGlassBackdropCoordinator.blurHandler,
             )
         } catch (_: Throwable) {
-            captureBmp.recycle()
+            surfaceCopyInFlight = false
         }
     }
 
     fun resetSurfaceCopyFlag() {
         isSurfaceCopyDisplay = false
+        hasSurfaceCopyFrame = false
+        surfaceCopyInFlight = false
     }
 
     fun captureFullBackdropForDrag() {
@@ -455,7 +570,7 @@ open class BvGlassView @JvmOverloads constructor(
     }
 
     fun captureOverscanEnvelopeSync(unionRectInWindow: Rect) {
-        if (!enableLiveBlur || BvTheme.isLowRamDevice || BvTheme.reduceTransparency) return
+        if (!shouldUseLiveBlur()) return
         if (BvGlassBackdropCoordinator.isCapturing) return
         val source = BvGlassBackdropCoordinator.getSource() ?: return
         if (!source.isShown || source.width <= 0 || source.height <= 0) return
@@ -507,6 +622,7 @@ open class BvGlassView @JvmOverloads constructor(
         synchronized(bufferLock) {
             displayBitmap?.recycle()
             displayBitmap = stBmp
+            displayCanvas = null
             displayShader = if (gpuPath) null else BitmapShader(stBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             dispValidW = validW
             dispValidH = validH
@@ -522,15 +638,15 @@ open class BvGlassView @JvmOverloads constructor(
 
     private fun refreshBackdropIfNeeded(curSrcX: Float, curSrcY: Float) {
         if (animationFrozen || blurInFlight) return
-        if (!enableLiveBlur || BvTheme.isLowRamDevice || BvTheme.reduceTransparency) return
+        if (!shouldUseLiveBlur()) return
         if (BvGlassBackdropCoordinator.isCapturing) return
         val source = BvGlassBackdropCoordinator.getSource() ?: return
         if (!source.isShown || source.width <= 0 || source.height <= 0) return
         if (width <= 0 || height <= 0) return
 
         val now = SystemClock.uptimeMillis()
-        if (BvPlaybackSettings.powerSaverMode && lastCaptureMs > 0L) return
-        if (now - lastCaptureMs < 16L) return
+        val intervalMs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) 16L else 33L
+        if (now - lastCaptureMs < intervalMs) return
         lastCaptureMs = now
 
         val pad = BvTheme.dp(OVERSCAN_PAD_DP)
@@ -602,12 +718,26 @@ open class BvGlassView @JvmOverloads constructor(
         synchronized(bufferLock) {
             val srcBmp = st ?: return
             val dst = ensureCpuSizedBitmap(workBitmap, validW, validH)
-            copyTopLeftPixels(srcBmp, dst, validW, validH)
+            if (dst !== workBitmap) {
+                workBitmap = dst
+                workCanvas = Canvas(dst)
+                workShader = BitmapShader(dst, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            }
+            val dstCanvas = workCanvas ?: Canvas(dst).also { workCanvas = it }
+            val dstShader = workShader ?: BitmapShader(dst, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).also {
+                workShader = it
+            }
+            copyTopLeftPixels(srcBmp, dstCanvas, validW, validH)
             BiliCore.blurBitmapInPlace(dst, blurRadiusPx)
             val prevDisp = displayBitmap
+            val prevCanvas = displayCanvas
+            val prevShader = displayShader
             displayBitmap = dst
+            displayCanvas = dstCanvas
+            displayShader = dstShader
             workBitmap = prevDisp
-            displayShader = BitmapShader(dst, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            workCanvas = if (prevDisp != null && !prevDisp.isRecycled) prevCanvas ?: Canvas(prevDisp) else null
+            workShader = if (prevDisp != null && !prevDisp.isRecycled) prevShader ?: BitmapShader(prevDisp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) else null
             dispValidW = validW
             dispValidH = validH
             dispSrcOriginX = srcLeft.toFloat()
@@ -628,8 +758,13 @@ open class BvGlassView @JvmOverloads constructor(
 
     private fun copyTopLeftPixels(src: Bitmap, dst: Bitmap, copyW: Int, copyH: Int) {
         val c = Canvas(dst)
-        val r = Rect(0, 0, copyW, copyH)
-        c.drawBitmap(src, r, r, null)
+        copyRectTemp.set(0, 0, copyW, copyH)
+        c.drawBitmap(src, copyRectTemp, copyRectTemp, surfaceBlendSrcPaint)
+    }
+
+    private fun copyTopLeftPixels(src: Bitmap, dstCanvas: Canvas, copyW: Int, copyH: Int) {
+        copyRectTemp.set(0, 0, copyW, copyH)
+        dstCanvas.drawBitmap(src, copyRectTemp, copyRectTemp, surfaceBlendSrcPaint)
     }
 
     override fun dispatchDraw(canvas: Canvas) {
@@ -651,7 +786,7 @@ open class BvGlassView @JvmOverloads constructor(
             curSrcY = (windowLocSelf[1] - windowLocSource[1]).toFloat()
         }
 
-        val useLive = enableLiveBlur && !BvTheme.isLowRamDevice && !BvTheme.reduceTransparency
+        val useLive = shouldUseLiveBlur()
         if (useLive) {
             if (!isSurfaceCopyDisplay) {
                 refreshBackdropIfNeeded(curSrcX, curSrcY)

@@ -127,6 +127,13 @@ object BiliCore {
     external fun danmakuIngest(handle: Long, segment: Int, data: ByteArray?): String?
     external fun danmakuConfigure(handle: Long, body: String): String?
     external fun danmakuSeek(handle: Long, timeMs: Long)
+    external fun danmakuAdvance(
+        handle: Long,
+        timeMs: Long,
+        width: Double,
+        height: Double,
+        baseFont: Double,
+    ): Long
     external fun danmakuTick(
         handle: Long,
         timeMs: Long,
@@ -325,5 +332,10 @@ object BiliCore {
     external fun routerParseTarget(rawTarget: String): String?
     external fun formatThumbUrl(rawUrl: String, widthPx: Int, heightPx: Int): String?
     external fun blurBitmapInPlace(bitmap: android.graphics.Bitmap, radius: Int): Boolean
+    external fun progressiveTopBlur(
+        srcBitmap: android.graphics.Bitmap,
+        dstBitmap: android.graphics.Bitmap,
+        strength: Float,
+    ): Boolean
     external fun qrEncodeJson(text: String): String?
 }

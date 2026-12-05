@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -282,6 +283,18 @@ object BvThemeScheduler : BvTheme.ThemeListener {
                 return
             }
 
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                lm.getCurrentLocation(provider, null, ctx.mainExecutor) { loc ->
+                    if (loc != null) {
+                        acceptLocation(loc)
+                    } else {
+                        _isLocationFetching = false
+                        notifyChanged()
+                    }
+                }
+                return
+            }
+
             @Suppress("DEPRECATION")
             lm.requestSingleUpdate(provider, object : LocationListener {
                 override fun onLocationChanged(location: Location) {
@@ -330,7 +343,7 @@ object BvThemeScheduler : BvTheme.ThemeListener {
 
     fun nextTransitionSummary(): String {
         if (_mode == MODE_MANUAL) {
-            return "手动切换深色与浅色外观，不会定时自动变更。"
+            return ""
         }
         if (_mode == MODE_CUSTOM && _darkStartMin == _lightStartMin) {
             return "开启与恢复时间相同，当前不会自动切换。"

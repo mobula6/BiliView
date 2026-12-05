@@ -1,5 +1,6 @@
 package com.dsh.bilinative.ui.search
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
@@ -17,6 +18,8 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -166,7 +169,9 @@ class SearchPage(
     private var defaultKeyword = ""
     private var defaultShowName = ""
     private var showingSearchFlow = false
-    private var searchHeaderCollapsed = false
+    private var searchHeaderOffsetPx = 0f
+    private var searchHeaderSnapAnimator: ValueAnimator? = null
+    private var lastHeaderDragDir = 0
 
     private var hotItems: List<HotSearchWord> = emptyList()
     private var discoverPool: List<String> = emptyList()
@@ -194,6 +199,8 @@ class SearchPage(
     private var showSkeleton = false
     private var footerState = FooterState.HIDDEN
     private var resultGen = 0
+    private var transitionGen = 0
+    private val slideSpring = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
     private var currentWidthDp = 760
     private var currentHeightDp = resources.configuration.screenHeightDp.coerceAtLeast(1)
@@ -207,7 +214,22 @@ class SearchPage(
     private var compactWideLanding = false
     private var compactFilterLayout = false
     private var darkGlassOverride = false
-    private var scrollDeltaAcc = 0
+    private val landingSnapRunnable = Runnable {
+        if (!showingSearchFlow && !searchInput.hasFocus()) {
+            val headerH = currentSearchHeaderHeightPx()
+            if (searchHeaderOffsetPx > 0.5f && searchHeaderOffsetPx < headerH - 0.5f) {
+                val shouldShow = when {
+                    landingScroll.scrollY < headerH * 0.85f -> true
+                    lastHeaderDragDir < 0 -> searchHeaderOffsetPx < headerH * 0.88f
+                    lastHeaderDragDir > 0 -> searchHeaderOffsetPx < headerH * 0.25f
+                    else -> searchHeaderOffsetPx < headerH * 0.50f
+                }
+                setSearchHeaderCollapsed(!shouldShow, animated = true)
+            } else if (searchHeaderOffsetPx >= headerH - 0.5f && landingScroll.scrollY < headerH * 0.85f) {
+                setSearchHeaderCollapsed(false, animated = true)
+            }
+        }
+    }
 
     // Left-edge interactive back to landing
     private var trackingEdgeBack = false
@@ -537,7 +559,28 @@ class SearchPage(
         assembleLandingSections(wide = true)
 
         landingScroll.isFillViewport = true
-        landingScroll.isVerticalScrollBarEnabled = true
+        landingScroll.clipToPadding = false
+        landingScroll.isVerticalScrollBarEnabled = false
+        landingScroll.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            if (!showingSearchFlow) {
+                val dy = scrollY - oldScrollY
+                if (dy > BvTheme.dp(4) && searchInput.hasFocus()) {
+                    searchInput.clearFocus()
+                    hideKeyboard()
+                }
+                if (!searchInput.hasFocus()) {
+                    searchHeaderSnapAnimator?.cancel()
+                    searchHeaderSnapAnimator = null
+                    if (dy > 0) lastHeaderDragDir = 1 else if (dy < 0) lastHeaderDragDir = -1
+                    val headerH = currentSearchHeaderHeightPx()
+                    val maxAllowedOffset = minOf(headerH, scrollY.coerceAtLeast(0).toFloat())
+                    val nextOffset = (searchHeaderOffsetPx + dy).coerceIn(0f, maxAllowedOffset)
+                    applySearchHeaderOffset(nextOffset)
+                    landingScroll.removeCallbacks(landingSnapRunnable)
+                    landingScroll.postDelayed(landingSnapRunnable, 130L)
+                }
+            }
+        }
         landingScroll.addView(landingContent, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         landingSwipe.setOnRefreshListener { loadLandingData() }
         landingSwipe.addView(landingScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -573,13 +616,13 @@ class SearchPage(
             landingContent.addView(
                 historyCard,
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = BvTheme.dp(16)
+                    topMargin = BvTheme.dp(12)
                 },
             )
             landingContent.addView(
                 discoverCard,
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = BvTheme.dp(if (compactWideLanding) 12 else 16)
+                    topMargin = BvTheme.dp(12)
                 },
             )
         }
@@ -595,6 +638,7 @@ class SearchPage(
             addItemDecoration(spacingDecoration)
             itemAnimator = null
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addOnScrollListener(createResultScrollListener(isUsers = false))
         }
         gridLayoutManager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
@@ -614,6 +658,7 @@ class SearchPage(
             adapter = usersAdapter
             itemAnimator = null
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addOnScrollListener(createResultScrollListener(isUsers = true))
         }
         usersSwipe.setOnRefreshListener {
@@ -637,6 +682,7 @@ class SearchPage(
             layoutManager = LinearLayoutManager(context)
             adapter = suggestAdapter
             itemAnimator = null
+            isVerticalScrollBarEnabled = false
         }
         suggestionPanel.apply {
             elevation = BvTheme.dpF(8f)
@@ -653,23 +699,19 @@ class SearchPage(
                 if (showingSearchFlow && !searchInput.hasFocus()) {
                     val hasItems = if (isUsers) userItems.isNotEmpty() else (!showSkeleton && resultItems.isNotEmpty())
                     if (hasItems) {
-                        val scrollOffset = rv.computeVerticalScrollOffset()
-                        if (scrollOffset <= BvTheme.dp(12)) {
-                            scrollDeltaAcc = 0
-                            setSearchHeaderCollapsed(false, animated = true)
-                        } else {
-                            if ((dy > 0 && scrollDeltaAcc < 0) || (dy < 0 && scrollDeltaAcc > 0)) {
-                                scrollDeltaAcc = 0
-                            }
-                            scrollDeltaAcc += dy
-                            if (!searchHeaderCollapsed && (dy > BvTheme.dp(12) || scrollDeltaAcc > BvTheme.dp(10)) && scrollOffset > BvTheme.dp(16)) {
-                                scrollDeltaAcc = 0
-                                setSearchHeaderCollapsed(true, animated = true)
-                            } else if (searchHeaderCollapsed && scrollDeltaAcc < -BvTheme.dp(16) && rv.scrollState == RecyclerView.SCROLL_STATE_DRAGGING) {
-                                scrollDeltaAcc = 0
-                                setSearchHeaderCollapsed(false, animated = true)
-                            }
+                        searchHeaderSnapAnimator?.cancel()
+                        searchHeaderSnapAnimator = null
+                        val headerH = currentSearchHeaderHeightPx()
+                        val scrollOffset = rv.computeVerticalScrollOffset().coerceAtLeast(0)
+                        val maxAllowedOffset = minOf(headerH, scrollOffset.toFloat())
+                        val ignoreBottomBounce = dy < 0 && !rv.canScrollVertically(1) && rv.scrollState != RecyclerView.SCROLL_STATE_DRAGGING
+                        if (dy > 0) lastHeaderDragDir = 1 else if (dy < 0 && !ignoreBottomBounce) lastHeaderDragDir = -1
+                        val nextOffset = when {
+                            dy > 0 -> (searchHeaderOffsetPx + dy).coerceIn(0f, maxAllowedOffset)
+                            dy < 0 && !ignoreBottomBounce -> (searchHeaderOffsetPx + dy).coerceIn(0f, maxAllowedOffset)
+                            else -> searchHeaderOffsetPx.coerceIn(0f, maxAllowedOffset)
                         }
+                        applySearchHeaderOffset(nextOffset)
                     }
                 }
                 if (dy <= 0 || loading || loadingMore || !hasMore || footerState == FooterState.ERROR) return
@@ -694,8 +736,11 @@ class SearchPage(
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
                     hideKeyboard()
-                } else if (!inlineMode && newState == RecyclerView.SCROLL_STATE_IDLE) {
-                    BvGlassBackdropCoordinator.notifyScrollIdle()
+                } else if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    snapSearchHeaderOnIdle(rv)
+                    if (!inlineMode) {
+                        BvGlassBackdropCoordinator.notifyScrollIdle()
+                    }
                 }
             }
         }
@@ -716,14 +761,32 @@ class SearchPage(
         )
         addView(suggestionPanel, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(searchHeaderBar, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        searchHeaderBar.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            val newH = (bottom - top).coerceAtLeast(0)
+            val oldH = (oldBottom - oldTop).coerceAtLeast(0)
+            if (newH > 0 && newH != oldH && showingSearchFlow) {
+                post {
+                    if (!isAttachedToWindow || !showingSearchFlow) return@post
+                    val activeRv = if (searchTypeIndex == 0) resultsRecycler else usersRecycler
+                    val atTop = !activeRv.canScrollVertically(-1) || activeRv.computeVerticalScrollOffset() <= BvTheme.dp(8)
+                    updateScrollInsets()
+                    if (atTop) {
+                        if (searchTypeIndex == 0) {
+                            gridLayoutManager.scrollToPositionWithOffset(0, 0)
+                        } else {
+                            (usersRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(0, 0)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun prefetchAhead(startIdx: Int) {
         if (expectedCoverW <= 0 || expectedCoverH <= 0 || startIdx >= resultItems.size) return
-        val radius = BvTheme.dpF(BvTheme.Radius.COVER)
         val end = (startIdx + currentCols * 2).coerceAtMost(resultItems.size)
         for (i in startIdx until end) {
-            BvImageLoader.prefetchCover(context, resultItems[i].coverUrl, expectedCoverW, expectedCoverH, radius)
+            BvImageLoader.prefetchCover(context, resultItems[i].coverUrl, expectedCoverW, expectedCoverH, 0f)
         }
     }
 
@@ -737,6 +800,9 @@ class SearchPage(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        landingScroll.removeCallbacks(landingSnapRunnable)
+        searchHeaderSnapAnimator?.cancel()
+        searchHeaderSnapAnimator = null
         suggestJob?.cancel()
         edgeVelocityTracker?.recycle()
         edgeVelocityTracker = null
@@ -751,12 +817,16 @@ class SearchPage(
             val newH = (h / density).toInt()
             if (newH != currentHeightDp) {
                 currentHeightDp = newH
-                val wantCompactWide = computeCompactWideLanding()
-                if (wantCompactWide != compactWideLanding) {
-                    compactWideLanding = wantCompactWide
-                    applyLandingCompactMetrics()
-                    rebuildHotCard()
-                    rebuildDiscoverCard()
+                post {
+                    if (!isAttachedToWindow) return@post
+                    val wantCompactWide = computeCompactWideLanding()
+                    if (wantCompactWide != compactWideLanding) {
+                        compactWideLanding = wantCompactWide
+                        applyLandingCompactMetrics()
+                        rebuildHotCard()
+                        rebuildDiscoverCard()
+                        requestLayout()
+                    }
                 }
             }
         }
@@ -773,7 +843,7 @@ class SearchPage(
     }
 
     private fun applyLandingCompactMetrics() {
-        val compact = compactWideLanding
+        val compact = compactWideLanding || !isWideLanding
         val cardPad = BvTheme.dp(if (compact) 12 else 16)
         hotCard.setPadding(cardPad, cardPad, cardPad, cardPad)
         historyCard.setPadding(cardPad, cardPad, cardPad, cardPad)
@@ -847,7 +917,6 @@ class SearchPage(
             applyLandingCompactMetrics()
             rebuildHotCard()
         }
-        landingContent.setPadding(edgePx, BvTheme.dp(4), edgePx, bottomDockInsetPx + BvTheme.dp(if (compactWideLanding) 16 else 32))
         rebuildDiscoverCard()
 
         val cols = when {
@@ -879,11 +948,22 @@ class SearchPage(
         val fieldBottom = BvTheme.dp(if (inlineMode) 6 else 12)
         val filterGap = BvTheme.dp(if (inlineMode) 6 else 8)
         val filterH = if (compactFilterLayout && searchTypeIndex == 0) BvTheme.dp(72) else BvTheme.dp(32)
-        return fieldTop + fieldH + if (filterContainer.visibility == VISIBLE) {
+        val formulaH = fieldTop + fieldH + if (showingSearchFlow || filterContainer.visibility == VISIBLE) {
             filterGap + filterH + filterGap
         } else {
             fieldBottom
         }
+        val measuredH = if (
+            showingSearchFlow &&
+            filterContainer.visibility == VISIBLE &&
+            searchHeaderBar.height > 0 &&
+            !searchHeaderBar.isLayoutRequested
+        ) {
+            searchHeaderBar.height
+        } else {
+            0
+        }
+        return maxOf(formulaH, measuredH)
     }
 
     private fun updateScrollInsets() {
@@ -894,7 +974,14 @@ class SearchPage(
         val fieldBottom = BvTheme.dp(if (inlineMode) 6 else 12)
         val landingTop = fieldTop + fieldH + fieldBottom
 
-        (landingSwipe.layoutParams as? FrameLayout.LayoutParams)?.topMargin = landingTop
+        (landingSwipe.layoutParams as? FrameLayout.LayoutParams)?.topMargin = 0
+        landingContent.setPadding(
+            edgePx,
+            landingTop + BvTheme.dp(4),
+            edgePx,
+            bottomDockInsetPx + BvTheme.dp(if (compactWideLanding) 16 else 32),
+        )
+        landingSwipe.setProgressViewOffset(false, landingTop, landingTop + BvTheme.dp(48))
 
         val resultsTop = resultsTopInsetPx()
         resultsRecycler.setPadding(edgePx, resultsTop + BvTheme.dp(8), edgePx, bottomDockInsetPx + BvTheme.dp(32))
@@ -917,7 +1004,7 @@ class SearchPage(
     }
 
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
-        if ((child === resultsSwipe || child === usersSwipe) && searchHeaderBar.visibility == VISIBLE) {
+        if ((child === landingSwipe || child === resultsSwipe || child === usersSwipe) && searchHeaderBar.visibility == VISIBLE) {
             val clipTop = (searchHeaderBar.bottom + searchHeaderBar.translationY).coerceIn(0f, height.toFloat())
             if (clipTop > 0.5f) {
                 val save = canvas.save()
@@ -930,38 +1017,58 @@ class SearchPage(
         return super.drawChild(canvas, child, drawingTime)
     }
 
+    private fun currentSearchHeaderHeightPx(): Float =
+        maxOf(searchHeaderBar.height, resultsTopInsetPx()).coerceAtLeast(1).toFloat()
+
+    private fun applySearchHeaderOffset(offsetPx: Float) {
+        val headerH = currentSearchHeaderHeightPx()
+        val clamped = offsetPx.coerceIn(0f, headerH)
+        searchHeaderOffsetPx = clamped
+        searchHeaderBar.translationY = -clamped
+        val fadeDist = (headerH * 0.82f).coerceAtLeast(1f)
+        searchHeaderBar.alpha = (1f - clamped / fadeDist).coerceIn(0f, 1f)
+        searchHeaderBar.visibility = if (clamped >= headerH - 0.5f) INVISIBLE else VISIBLE
+        searchHeaderBar.isEnabled = clamped < headerH * 0.55f
+        invalidate()
+    }
+
     private fun setSearchHeaderCollapsed(collapsed: Boolean, animated: Boolean) {
-        val next = if (collapsed && (!showingSearchFlow || searchInput.hasFocus())) false else collapsed
-        if (searchHeaderCollapsed == next) return
-        searchHeaderCollapsed = next
-        val headerH = maxOf(searchHeaderBar.height, resultsTopInsetPx()).coerceAtLeast(1)
-        val ty = if (next) -headerH.toFloat() else 0f
-        val alpha = if (next) 0f else 1f
+        val next = if (collapsed && searchInput.hasFocus()) false else collapsed
+        val target = if (next) currentSearchHeaderHeightPx() else 0f
+        searchHeaderSnapAnimator?.cancel()
+        searchHeaderSnapAnimator = null
         searchHeaderBar.animate().setListener(null).setUpdateListener(null).cancel()
-        if (!next) {
-            searchHeaderBar.visibility = VISIBLE
+        if (!animated || BvTheme.reduceMotion || !isAttachedToWindow || kotlin.math.abs(searchHeaderOffsetPx - target) <= 0.5f) {
+            applySearchHeaderOffset(target)
+            return
         }
-        searchHeaderBar.isEnabled = !next
-        if (animated && !BvTheme.reduceMotion && isAttachedToWindow) {
-            searchHeaderBar.animate()
-                .translationY(ty)
-                .alpha(alpha)
-                .setDuration(BvTheme.Motion.FADE_MS)
-                .setUpdateListener { invalidate() }
-                .withEndAction {
-                    searchHeaderBar.animate().setUpdateListener(null)
-                    if (searchHeaderCollapsed) {
-                        searchHeaderBar.visibility = INVISIBLE
-                    }
-                    invalidate()
-                }
-                .start()
-        } else {
-            searchHeaderBar.translationY = ty
-            searchHeaderBar.alpha = alpha
-            searchHeaderBar.visibility = if (next) INVISIBLE else VISIBLE
-            invalidate()
+        val start = searchHeaderOffsetPx
+        searchHeaderSnapAnimator = ValueAnimator.ofFloat(start, target).apply {
+            duration = BvTheme.Motion.FADE_MS
+            interpolator = slideSpring
+            addUpdateListener { anim -> applySearchHeaderOffset(anim.animatedValue as Float) }
+            start()
         }
+    }
+
+    private fun snapSearchHeaderOnIdle(rv: RecyclerView) {
+        if (!showingSearchFlow || searchInput.hasFocus()) return
+        val headerH = currentSearchHeaderHeightPx()
+        val scrollOffset = rv.computeVerticalScrollOffset().coerceAtLeast(0)
+        if (searchHeaderOffsetPx <= 0.5f) return
+        if (searchHeaderOffsetPx >= headerH - 0.5f) {
+            if (scrollOffset < headerH * 0.85f) {
+                setSearchHeaderCollapsed(false, animated = true)
+            }
+            return
+        }
+        val shouldShow = when {
+            scrollOffset < headerH * 0.85f -> true
+            lastHeaderDragDir < 0 -> searchHeaderOffsetPx < headerH * 0.88f
+            lastHeaderDragDir > 0 -> searchHeaderOffsetPx < headerH * 0.25f
+            else -> searchHeaderOffsetPx < headerH * 0.50f
+        }
+        setSearchHeaderCollapsed(!shouldShow, animated = true)
     }
 
     fun ensureLoaded() {
@@ -1120,14 +1227,30 @@ class SearchPage(
         }
     }
 
+    private fun fadeReveal(view: View) {
+        view.animate().setListener(null).cancel()
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            view.alpha = 1f
+            return
+        }
+        view.alpha = 0f
+        view.animate()
+            .alpha(1f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
     private fun showSuggestionPanel() {
         if (suggestions.isEmpty()) {
             hideSuggestionPanel()
             return
         }
+        val wasHidden = suggestionPanel.visibility != VISIBLE
         val targetH = (BvTheme.dp(46) * suggestions.size).coerceAtMost(BvTheme.dp(276))
         (suggestionRecycler.layoutParams as? FrameLayout.LayoutParams)?.height = targetH
         suggestionPanel.visibility = VISIBLE
+        if (wasHidden) fadeReveal(suggestionPanel)
         suggestAdapter.notifyDataSetChanged()
     }
 
@@ -1159,6 +1282,7 @@ class SearchPage(
         suggestJob?.cancel()
         suggestGen++
         resultGen++
+        val tGen = ++transitionGen
         loading = false
         loadingMore = false
         showSkeleton = false
@@ -1169,10 +1293,12 @@ class SearchPage(
         hideSuggestionPanel()
         hintLabel.visibility = GONE
         stateOverlay.hideAll()
-        resultsSwipe.visibility = GONE
-        usersSwipe.visibility = GONE
-        filterContainer.visibility = GONE
         showingSearchFlow = false
+        lastHeaderDragDir = 0
+        filterContainer.animate().setListener(null).cancel()
+        filterContainer.visibility = GONE
+        filterContainer.alpha = 1f
+        landingScroll.removeCallbacks(landingSnapRunnable)
         setSearchHeaderCollapsed(false, animated = false)
         if (resignKeyboard) {
             suppressingWatcher = true
@@ -1182,20 +1308,70 @@ class SearchPage(
             searchInput.clearFocus()
             hideKeyboard()
         }
-        landingSwipe.visibility = VISIBLE
-        landingSwipe.alpha = 1f
-        landingSwipe.translationX = 0f
         updateBackButtonVisibility()
         updateSearchHeaderAppearance()
         updateScrollInsets()
         if (!hasLoadedLanding) {
             ensureLoaded()
         }
+
+        val activeResults = if (resultsSwipe.visibility == VISIBLE) resultsSwipe else if (usersSwipe.visibility == VISIBLE) usersSwipe else null
+        resultsSwipe.animate().setListener(null).cancel()
+        usersSwipe.animate().setListener(null).cancel()
+        landingSwipe.animate().setListener(null).cancel()
+
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            resultsSwipe.visibility = GONE
+            resultsSwipe.translationX = 0f
+            resultsSwipe.alpha = 1f
+            usersSwipe.visibility = GONE
+            usersSwipe.translationX = 0f
+            usersSwipe.alpha = 1f
+            landingSwipe.visibility = VISIBLE
+            landingSwipe.translationX = 0f
+            landingSwipe.alpha = 1f
+            return
+        }
+
+        val shiftPx = BvTheme.dpF(28f)
+        if (activeResults != null) {
+            activeResults.animate()
+                .translationX(shiftPx)
+                .alpha(0f)
+                .setDuration(200L)
+                .setInterpolator(slideSpring)
+                .withEndAction {
+                    if (transitionGen == tGen && !showingSearchFlow) {
+                        resultsSwipe.visibility = GONE
+                        resultsSwipe.translationX = 0f
+                        resultsSwipe.alpha = 1f
+                        usersSwipe.visibility = GONE
+                        usersSwipe.translationX = 0f
+                        usersSwipe.alpha = 1f
+                    }
+                }
+                .start()
+        } else {
+            resultsSwipe.visibility = GONE
+            usersSwipe.visibility = GONE
+        }
+
+        landingSwipe.visibility = VISIBLE
+        landingSwipe.translationX = -BvTheme.dpF(20f)
+        landingSwipe.alpha = 0f
+        landingSwipe.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(220L)
+            .setInterpolator(slideSpring)
+            .start()
     }
 
     private fun executeSearch(keyword: String, reset: Boolean) {
         if (reset) {
             resultGen++
+            val tGen = ++transitionGen
+            val wasInLanding = !showingSearchFlow
             loading = true
             loadingMore = false
             lastPrefetchPos = -1
@@ -1204,33 +1380,82 @@ class SearchPage(
             footerState = FooterState.HIDDEN
             showingSearchFlow = true
             updateBackButtonVisibility()
-            filterContainer.visibility = VISIBLE
             sortBar.visibility = if (searchTypeIndex == 0) VISIBLE else GONE
+            filterContainer.visibility = VISIBLE
             updateSearchHeaderAppearance()
             updateScrollInsets()
             setSearchHeaderCollapsed(false, animated = true)
-            landingSwipe.visibility = GONE
             hideSuggestionPanel()
             hintLabel.visibility = GONE
             stateOverlay.hideAll()
 
+            resultsSwipe.animate().setListener(null).cancel()
+            usersSwipe.animate().setListener(null).cancel()
+            filterContainer.animate().setListener(null).cancel()
+            landingSwipe.animate().setListener(null).cancel()
+
+            val targetPanel: View
             if (searchTypeIndex == 1) {
                 showSkeleton = false
                 resultsSwipe.visibility = GONE
                 usersSwipe.visibility = VISIBLE
+                targetPanel = usersSwipe
                 userItems.clear()
                 seenMids.clear()
                 usersAdapter.notifyDataSetChanged()
-                usersRecycler.scrollToPosition(0)
+                (usersRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(0, 0)
                 stateOverlay.showLoading("正在搜索…")
             } else {
-                showSkeleton = false
+                showSkeleton = true
                 usersSwipe.visibility = GONE
                 resultsSwipe.visibility = VISIBLE
+                targetPanel = resultsSwipe
                 resultItems.clear()
                 seenBvids.clear()
                 resultsAdapter.notifyDataSetChanged()
-                resultsRecycler.scrollToPosition(0)
+                gridLayoutManager.scrollToPositionWithOffset(0, 0)
+            }
+
+            if (BvTheme.reduceMotion || !isAttachedToWindow) {
+                landingSwipe.visibility = GONE
+                landingSwipe.translationX = 0f
+                landingSwipe.alpha = 1f
+                filterContainer.alpha = 1f
+                targetPanel.translationX = 0f
+                targetPanel.alpha = 1f
+            } else if (wasInLanding) {
+                filterContainer.alpha = 0f
+                filterContainer.animate().alpha(1f).setDuration(200L).setInterpolator(slideSpring).start()
+
+                if (landingSwipe.visibility == VISIBLE) {
+                    landingSwipe.animate()
+                        .translationX(-BvTheme.dpF(18f))
+                        .alpha(0f)
+                        .setDuration(180L)
+                        .setInterpolator(slideSpring)
+                        .withEndAction {
+                            if (transitionGen == tGen && showingSearchFlow) {
+                                landingSwipe.visibility = GONE
+                                landingSwipe.translationX = 0f
+                                landingSwipe.alpha = 1f
+                            }
+                        }
+                        .start()
+                }
+                targetPanel.translationX = BvTheme.dpF(28f)
+                targetPanel.alpha = 0f
+                targetPanel.animate()
+                    .translationX(0f)
+                    .alpha(1f)
+                    .setDuration(220L)
+                    .setInterpolator(slideSpring)
+                    .start()
+            } else {
+                landingSwipe.visibility = GONE
+                filterContainer.visibility = VISIBLE
+                filterContainer.alpha = 1f
+                targetPanel.translationX = 0f
+                fadeReveal(targetPanel)
             }
         } else {
             if (loading || loadingMore || !hasMore) return
@@ -1302,8 +1527,17 @@ class SearchPage(
                 } else {
                     stateOverlay.hideAll()
                     usersSwipe.visibility = VISIBLE
-                    if (reset) usersAdapter.notifyDataSetChanged()
-                    else {
+                    if (reset) {
+                        usersAdapter.notifyDataSetChanged()
+                        if (!usersRecycler.canScrollVertically(-1) || usersRecycler.computeVerticalScrollOffset() <= BvTheme.dp(8)) {
+                            usersRecycler.post {
+                                if (isAttachedToWindow && showingSearchFlow) {
+                                    updateScrollInsets()
+                                    (usersRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(0, 0)
+                                }
+                            }
+                        }
+                    } else {
                         if (added > 0) usersAdapter.notifyItemRangeInserted(start, added)
                         usersAdapter.notifyItemChanged(userItems.size)
                     }
@@ -1340,8 +1574,22 @@ class SearchPage(
                 } else {
                     stateOverlay.hideAll()
                     resultsSwipe.visibility = VISIBLE
-                    if (reset) resultsAdapter.notifyDataSetChanged()
-                    else {
+                    if (reset) {
+                        resultsAdapter.notifyDataSetChanged()
+                        if (!resultsRecycler.canScrollVertically(-1) || resultsRecycler.computeVerticalScrollOffset() <= BvTheme.dp(8)) {
+                            resultsRecycler.post {
+                                if (isAttachedToWindow && showingSearchFlow) {
+                                    updateScrollInsets()
+                                    gridLayoutManager.scrollToPositionWithOffset(0, 0)
+                                }
+                            }
+                        }
+                        if (!BvTheme.reduceMotion && isAttachedToWindow) {
+                            resultsRecycler.animate().cancel()
+                            resultsRecycler.alpha = 0.45f
+                            resultsRecycler.animate().alpha(1f).setDuration(180L).setInterpolator(slideSpring).start()
+                        }
+                    } else {
                         if (added > 0) resultsAdapter.notifyItemRangeInserted(start, added)
                         resultsAdapter.notifyItemChanged(resultItems.size)
                     }
@@ -1397,12 +1645,13 @@ class SearchPage(
     private fun rebuildHotCard() {
         hotRowsContainer.removeAllViews()
         val count = hotItems.size.coerceAtMost(10)
-        if (compactWideLanding && count > 0) {
+        val useTwoCols = (compactWideLanding || (!inlineMode && currentWidthDp >= 340)) && count > 0
+        if (useTwoCols) {
             val cols = 2
             val rowCount = (count + cols - 1) / cols
             val rowH = BvTheme.dp(28)
             val vGap = BvTheme.dp(3)
-            val hGap = BvTheme.dp(12)
+            val hGap = BvTheme.dp(10)
             for (r in 0 until rowCount) {
                 val pairRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1796,6 +2045,9 @@ class SearchPage(
         if (isPointInView(typeBar, x, y) || isPointInView(sortBar, x, y)) return false
         return true
     }
+
+    fun canHandleEdgeSwipeBack(): Boolean =
+        !inlineMode && !isPushedOnHost() && (showingSearchFlow || suggestionPanel.visibility == VISIBLE || searchInput.hasFocus())
 
     override fun canPanelInteractivePopAt(x: Float, y: Float): Boolean = canInteractivePopAt(x, y)
 

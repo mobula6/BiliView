@@ -6,6 +6,7 @@ import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
@@ -30,6 +31,7 @@ import com.dsh.bilinative.theme.BvTheme.ColorRole
 import com.dsh.bilinative.theme.BvTheme.TextRole
 import com.dsh.bilinative.ui.account.QrLoginDialog
 import com.dsh.bilinative.ui.common.BvComponents
+import com.dsh.bilinative.ui.common.BvImeVisibilityBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,7 +63,7 @@ class CommentComposerBar(
     private val editText = EditText(context)
     private val emojiBtn = ImageView(context)
     private val sendBtn = TextView(context)
-    private val emojiPicker: EmojiPickerView
+    private var emojiPicker: EmojiPickerView? = null
 
     private var oid: Long = 0L
     private var replyType: Int = 1
@@ -73,6 +75,14 @@ class CommentComposerBar(
     private var sending = false
     private var emojiOpen = false
     private var darkGlassOverride = false
+    private var multilineMode = false
+    private var compactWidthMode = false
+    private val imeVisibilityListener = BvImeVisibilityBridge.Listener { visible ->
+        if (!visible && !emojiOpen && editText.text?.toString().isNullOrBlank()) {
+            clearReplyTarget()
+            editText.clearFocus()
+        }
+    }
 
     init {
         orientation = VERTICAL
@@ -100,7 +110,7 @@ class CommentComposerBar(
         inputRow.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(BvTheme.dp(14), BvTheme.dp(8), BvTheme.dp(14), BvTheme.dp(12))
+            setPadding(BvTheme.dp(12), BvTheme.dp(6), BvTheme.dp(12), BvTheme.dp(8))
         }
 
         avatarSlotBtn.apply {
@@ -109,19 +119,21 @@ class CommentComposerBar(
             setOnClickListener { showAccountSwitcherPopover() }
         }
         avatarImage.scaleType = ImageView.ScaleType.CENTER_CROP
-        avatarSlotBtn.addView(avatarImage, FrameLayout.LayoutParams(BvTheme.dp(30), BvTheme.dp(30), Gravity.CENTER))
-        avatarSlotBtn.addView(avatarRing, FrameLayout.LayoutParams(BvTheme.dp(30), BvTheme.dp(30), Gravity.CENTER))
-        inputRow.addView(avatarSlotBtn, LayoutParams(BvTheme.dp(32), BvTheme.dp(32)).apply {
-            marginEnd = BvTheme.dp(8)
+        avatarSlotBtn.addView(avatarImage, FrameLayout.LayoutParams(BvTheme.dp(26), BvTheme.dp(26), Gravity.CENTER))
+        avatarSlotBtn.addView(avatarRing, FrameLayout.LayoutParams(BvTheme.dp(26), BvTheme.dp(26), Gravity.CENTER))
+        inputRow.addView(avatarSlotBtn, LayoutParams(BvTheme.dp(28), BvTheme.dp(28)).apply {
+            marginEnd = BvTheme.dp(6)
         })
 
         editText.apply {
             hint = "发一条友善的评论"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            maxLines = 4
-            minHeight = BvTheme.dp(40)
+            setHorizontallyScrolling(false)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minHeight = BvTheme.dp(34)
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(BvTheme.dp(14), BvTheme.dp(8), BvTheme.dp(14), BvTheme.dp(8))
+            setPadding(BvTheme.dp(12), BvTheme.dp(6), BvTheme.dp(12), BvTheme.dp(6))
             BvTheme.applyText(this, TextRole.CommentInput, ColorRole.TextPrimary)
             setOnClickListener {
                 if (emojiOpen) toggleEmojiPicker(false)
@@ -137,6 +149,12 @@ class CommentComposerBar(
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
+                    val hasAny = !s.isNullOrEmpty()
+                    if (hasAny != multilineMode) {
+                        multilineMode = hasAny
+                        maxLines = if (hasAny) 4 else 1
+                        ellipsize = if (hasAny) null else TextUtils.TruncateAt.END
+                    }
                     updateSendButtonStyle()
                 }
             })
@@ -146,11 +164,11 @@ class CommentComposerBar(
         emojiBtn.apply {
             setImageResource(R.drawable.ic_mood_smile_24)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(BvTheme.dp(4), BvTheme.dp(4), BvTheme.dp(4), BvTheme.dp(4))
+            setPadding(BvTheme.dp(3), BvTheme.dp(3), BvTheme.dp(3), BvTheme.dp(3))
             BvComponents.applyPressFeedback(this)
             setOnClickListener { toggleEmojiPicker(!emojiOpen) }
         }
-        inputRow.addView(emojiBtn, LayoutParams(BvTheme.dp(32), BvTheme.dp(32)).apply {
+        inputRow.addView(emojiBtn, LayoutParams(BvTheme.dp(28), BvTheme.dp(28)).apply {
             marginStart = BvTheme.dp(6)
         })
 
@@ -160,27 +178,30 @@ class CommentComposerBar(
             BvComponents.applyPressFeedback(this)
             setOnClickListener { submitComment() }
         }
-        inputRow.addView(sendBtn, LayoutParams(BvTheme.dp(56), BvTheme.dp(40)).apply {
-            marginStart = BvTheme.dp(8)
+        inputRow.addView(sendBtn, LayoutParams(BvTheme.dp(50), BvTheme.dp(34)).apply {
+            marginStart = BvTheme.dp(6)
         })
 
         addView(inputRow, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        emojiPicker = EmojiPickerView(
+        AccountSession.addSlotsListener(this)
+        applyTheme()
+        syncSlotUi(AccountSession.snapshot())
+    }
+
+    private fun ensureEmojiPicker(): EmojiPickerView {
+        return emojiPicker ?: EmojiPickerView(
             context = context,
             onPickEmote = { emoteToken ->
                 val pos = editText.selectionStart.coerceAtLeast(0)
                 editText.text.insert(pos, emoteToken)
             },
             onBackspace = { performSmartBackspace() },
-        ).apply {
-            visibility = GONE
+        ).also { picker ->
+            picker.visibility = GONE
+            addView(picker, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            emojiPicker = picker
         }
-        addView(emojiPicker, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        AccountSession.addSlotsListener(this)
-        applyTheme()
-        syncSlotUi(AccountSession.snapshot())
     }
 
     fun bindTarget(oid: Long, replyType: Int, defaultRoot: Long = 0L, defaultParent: Long = 0L) {
@@ -212,11 +233,12 @@ class CommentComposerBar(
 
     private fun toggleEmojiPicker(show: Boolean) {
         emojiOpen = show
-        emojiPicker.visibility = if (show) VISIBLE else GONE
+        val picker = if (show) ensureEmojiPicker() else emojiPicker
+        picker?.visibility = if (show) VISIBLE else GONE
         emojiBtn.setImageResource(if (show) R.drawable.ic_keyboard_24 else R.drawable.ic_mood_smile_24)
         BvComponents.tintIcon(emojiBtn, if (show) ColorRole.Accent else ColorRole.TextSecondary)
         if (show) {
-            emojiPicker.ensureLoaded()
+            picker?.ensureLoaded()
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.hideSoftInputFromWindow(editText.windowToken, 0)
         } else {
@@ -266,11 +288,19 @@ class CommentComposerBar(
         )
     }
 
-    fun dismissOverlays() {
-        if (emojiOpen) toggleEmojiPicker(false)
+    fun dismissOverlays(clearEmptyReplyTarget: Boolean = true) {
+        if (emojiOpen) {
+            emojiOpen = false
+            emojiPicker?.visibility = GONE
+            emojiBtn.setImageResource(R.drawable.ic_mood_smile_24)
+            BvComponents.tintIcon(emojiBtn, ColorRole.TextSecondary, darkOverride = darkGlassOverride)
+        }
         editText.clearFocus()
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(editText.windowToken, 0)
+        if (clearEmptyReplyTarget && editText.text?.toString().isNullOrBlank()) {
+            clearReplyTarget()
+        }
     }
 
     private fun submitComment() {
@@ -393,9 +423,28 @@ class CommentComposerBar(
         val hasText = !editText.text?.toString()?.trim().isNullOrEmpty()
         BvTheme.applyText(sendBtn, TextRole.Button, if (hasText) ColorRole.OnAccent else ColorRole.TextSecondary)
         sendBtn.setTextColor(themedColor(if (hasText) ColorRole.OnAccent else ColorRole.TextSecondary))
+        if (compactWidthMode) sendBtn.textSize = 13f
         sendBtn.background = GradientDrawable().apply {
             setColor(themedColor(if (hasText) ColorRole.Accent else ColorRole.ControlFill))
-            cornerRadius = BvTheme.dpF(20f)
+            cornerRadius = BvTheme.dpF(17f)
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && w != oldw) {
+            val wantCompact = w < BvTheme.dp(360)
+            if (wantCompact != compactWidthMode) {
+                compactWidthMode = wantCompact
+                post {
+                    if (isAttachedToWindow) {
+                        BvTheme.applyText(editText, TextRole.CommentInput, ColorRole.TextPrimary)
+                        editText.setTextColor(themedColor(ColorRole.TextPrimary))
+                        if (compactWidthMode) editText.textSize = 13f
+                        updateSendButtonStyle()
+                    }
+                }
+            }
         }
     }
 
@@ -409,9 +458,10 @@ class CommentComposerBar(
         replyClearBtn.colorFilter = android.graphics.PorterDuffColorFilter(themedColor(ColorRole.TextSecondary), android.graphics.PorterDuff.Mode.SRC_IN)
         BvTheme.applyText(editText, TextRole.CommentInput, ColorRole.TextPrimary)
         editText.setTextColor(themedColor(ColorRole.TextPrimary))
+        if (compactWidthMode) editText.textSize = 13f
         editText.setHintTextColor(themedColor(ColorRole.TextTertiary))
         editText.background = GradientDrawable().apply {
-            cornerRadius = BvTheme.dpF(20f)
+            cornerRadius = BvTheme.dpF(17f)
             setColor(themedColor(ColorRole.ControlFill))
             setStroke(1, themedColor(ColorRole.CardBorder))
         }
@@ -421,11 +471,17 @@ class CommentComposerBar(
             themedColor(if (emojiOpen) ColorRole.Accent else ColorRole.TextSecondary),
             android.graphics.PorterDuff.Mode.SRC_IN,
         )
-        emojiPicker.applyTheme()
+        emojiPicker?.applyTheme()
         syncSlotUi(AccountSession.snapshot())
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        BvImeVisibilityBridge.addListener(imeVisibilityListener)
+    }
+
     override fun onDetachedFromWindow() {
+        BvImeVisibilityBridge.removeListener(imeVisibilityListener)
         super.onDetachedFromWindow()
         AccountSession.removeSlotsListener(this)
         scope.cancel()

@@ -627,6 +627,11 @@ JNIEXPORT void JNICALL JNI_FN(danmakuSeek)(JNIEnv *env, jobject thiz, jlong hand
     bili_danmaku_seek((BiliDanmakuHandle *)(uintptr_t)handle, (int64_t)timeMs);
 }
 
+JNIEXPORT jlong JNICALL JNI_FN(danmakuAdvance)(JNIEnv *env, jobject thiz, jlong handle, jlong timeMs, jdouble width, jdouble height, jdouble baseFont) {
+    (void)env; (void)thiz;
+    return (jlong)bili_danmaku_advance((BiliDanmakuHandle *)(uintptr_t)handle, (int64_t)timeMs, (double)width, (double)height, (double)baseFont);
+}
+
 JNIEXPORT jstring JNICALL JNI_FN(danmakuTick)(JNIEnv *env, jobject thiz, jlong handle, jlong timeMs, jdouble width, jdouble height, jdouble baseFont) {
     (void)thiz;
     return take_rust_string(env, bili_danmaku_tick((BiliDanmakuHandle *)(uintptr_t)handle, (int64_t)timeMs, (double)width, (double)height, (double)baseFont));
@@ -1469,6 +1474,52 @@ JNIEXPORT jboolean JNICALL JNI_FN(blurBitmapInPlace)(JNIEnv *env, jobject thiz, 
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) return JNI_FALSE;
     int32_t ok = bili_blur_rgba_in_place((uint8_t *)pixels, info.width, info.height, (uint32_t)radius);
     AndroidBitmap_unlockPixels(env, bitmap);
+    return ok != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(progressiveTopBlur)(
+    JNIEnv *env,
+    jobject thiz,
+    jobject srcBitmap,
+    jobject dstBitmap,
+    jfloat strength
+) {
+    (void)thiz;
+    if (!srcBitmap || !dstBitmap || (*env)->IsSameObject(env, srcBitmap, dstBitmap)) return JNI_FALSE;
+    AndroidBitmapInfo srcInfo;
+    AndroidBitmapInfo dstInfo;
+    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (srcInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        dstInfo.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        srcInfo.width < 4 ||
+        srcInfo.height < 4 ||
+        dstInfo.width != srcInfo.width ||
+        dstInfo.height < 2 ||
+        dstInfo.height > srcInfo.height ||
+        srcInfo.stride != srcInfo.width * 4 ||
+        dstInfo.stride != dstInfo.width * 4) {
+        return JNI_FALSE;
+    }
+    void *srcPixels = NULL;
+    void *dstPixels = NULL;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcPixels) != ANDROID_BITMAP_RESULT_SUCCESS || !srcPixels) {
+        return JNI_FALSE;
+    }
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstPixels) != ANDROID_BITMAP_RESULT_SUCCESS || !dstPixels) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+    int32_t ok = bili_progressive_top_blur(
+        (const uint8_t *)srcPixels,
+        srcInfo.width,
+        srcInfo.height,
+        (uint8_t *)dstPixels,
+        dstInfo.height,
+        (float)strength
+    );
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    AndroidBitmap_unlockPixels(env, srcBitmap);
     return ok != 0 ? JNI_TRUE : JNI_FALSE;
 }
 

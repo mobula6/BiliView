@@ -97,19 +97,19 @@ class LoudnessInlineView(
             ModeSpec(
                 mode = BvPlaybackSettings.LOUDNESS_HIGH,
                 title = "高动态",
-                subtitle = "提升人声与弱音细节（+7.0 dB）",
+                subtitle = "+7.0 dB",
                 iconRes = R.drawable.ic_sliders_20,
             ),
             ModeSpec(
                 mode = BvPlaybackSettings.LOUDNESS_STANDARD,
                 title = "标准",
-                subtitle = "柔和平衡高低音量差（+3.5 dB）",
+                subtitle = "+3.5 dB",
                 iconRes = R.drawable.ic_sliders_20,
             ),
             ModeSpec(
                 mode = BvPlaybackSettings.LOUDNESS_OFF,
                 title = "关闭",
-                subtitle = "保留视频原始输出电平",
+                subtitle = "",
                 iconRes = R.drawable.ic_eye_off_20,
             ),
         )
@@ -151,6 +151,7 @@ class LoudnessInlineView(
             text = spec.subtitle
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            visibility = if (spec.subtitle.isBlank()) GONE else VISIBLE
         }
         textCol.addView(title)
         textCol.addView(subtitle, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {

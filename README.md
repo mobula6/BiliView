@@ -119,6 +119,7 @@ bash tools/package_github_release.sh
 |---|---|---|
 | iPad Pro 10.5 (`iPad7,3`) / iOS 10.3.3 (`arm64`) | 已实机验证 | 主力 iPad 开发与测试设备，浏览、播放、弹幕、双账号 UI 路径与打包流程均已实测 |
 | Huawei MatePad 10.4 (`BAH3-W09`) / Android 10 (API 29) | 已实机验证 | 主力 Android 平板验证设备，横竖屏自适应、Media3 DASH 4K/HDR、60fps 弹幕、四边 Dock 与双账号 UI 均已实测 |
+| LG V20 (`Snapdragon 820`) / Android 11 (API 30) | 已实机验证 | 主力 Android 手机与 80Hz 性能基准设备，竖横自动全屏与回正、AVC 解码、`2x` 弹幕、30fps 评论实时模糊及顶部渐进模糊均已实测 |
 | 其他 iOS 10.3.x 至 iPadOS 18+ (`arm64` iPad) | 待社区验证 | 基于 `iPhoneOS10.3.sdk` 公开 API 编译，未在其他机型与高版本系统逐项实测 |
 | 其他 Android 8.0 – Android 16 手机与平板 | 待社区验证 | 基于纯 Android `View` / `Canvas` 与 Media3 构建（含 16KB 页对齐），更多机型有待社区反馈 |
 

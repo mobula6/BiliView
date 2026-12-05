@@ -1,13 +1,19 @@
 package com.dsh.bilinative.ui.personal
 
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -30,6 +36,8 @@ import com.dsh.bilinative.theme.BvThemeScheduler
 import com.dsh.bilinative.ui.common.BvComponents
 import com.dsh.bilinative.ui.common.BvDialog
 import com.dsh.bilinative.ui.common.BvSwitchView
+import com.dsh.bilinative.ui.common.CollapsibleHeaderHelper
+import com.dsh.bilinative.ui.common.MaxWidthFrameLayout
 import com.dsh.bilinative.ui.common.NavigationHostView
 import com.dsh.bilinative.ui.common.PanelContentView
 import com.dsh.bilinative.ui.common.PopInterceptable
@@ -39,6 +47,8 @@ import com.dsh.bilinative.ui.player.HardwareCodecProbe
 import com.dsh.bilinative.ui.settings.BackgroundSettingsPage
 import com.dsh.bilinative.ui.settings.LoudnessInlineView
 import com.dsh.bilinative.ui.settings.ThemeSchedulePage
+import com.dsh.bilinative.ui.shell.BvDockConfig
+import com.dsh.bilinative.ui.shell.DockCustomConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,11 +80,12 @@ class SettingsPage(
     AccountSession.SlotsListener,
     BvThemeScheduler.Listener,
     BvPlaybackSettings.DockExpandedListener,
+    BvDockConfig.Listener,
     BvLogManager.Listener {
 
     private companion object {
         const val MAX_WIDTH_DP = 1040
-        const val TWO_COL_BREAKPOINT_DP = 760
+        const val TWO_COL_BREAKPOINT_DP = 680
         const val ROW_HEIGHT_DP = 54
     }
 
@@ -94,12 +105,12 @@ class SettingsPage(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val headerHolder: SubpageHeaderHolder
+    private val headerHelper: CollapsibleHeaderHelper
     private val scroll = ScrollView(context)
     private val contentCol = LinearLayout(context)
     private val columnsWrap = LinearLayout(context)
     private val leftCol = LinearLayout(context)
     private val rightCol = LinearLayout(context)
-    private val footerLabel = TextView(context)
 
     private val sectionHeaders = ArrayList<TextView>()
     private val groupCards = ArrayList<LinearLayout>()
@@ -110,16 +121,27 @@ class SettingsPage(
     private lateinit var lookMainList: LinearLayout
     private var lookScheduleView: ThemeSchedulePage? = null
     private var lookTransitioning = false
+    private var lookHeightAnimator: ValueAnimator? = null
 
     private lateinit var playbackCardHost: FrameLayout
     private lateinit var playbackMainList: LinearLayout
     private var playbackLoudnessView: LoudnessInlineView? = null
     private var playbackTransitioning = false
+    private var playbackHeightAnimator: ValueAnimator? = null
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var inlineSwipeTargetKind = 0 // 0=none, 1=look, 2=playback
+    private var inlineSwipeTracking = false
+    private var inlineSwipeLockedOut = false
+    private var inlineSwipeDownX = 0f
+    private var inlineSwipeDownY = 0f
+    private var inlineSwipeTracker: VelocityTracker? = null
 
     private lateinit var accountRow: SettingRowHolder
     private lateinit var diagnosticsRow: SettingRowHolder
     private lateinit var themeScheduleRow: SettingRowHolder
     private lateinit var backgroundRow: SettingRowHolder
+    private lateinit var dockCustomizeRow: SettingRowHolder
     private lateinit var volumeBalanceRow: SettingRowHolder
 
     private lateinit var darkSwitch: BvSwitchView
@@ -128,6 +150,8 @@ class SettingsPage(
     private lateinit var autoRefreshSwitch: BvSwitchView
     private lateinit var backgroundPlaybackSwitch: BvSwitchView
     private lateinit var powerSaverSwitch: BvSwitchView
+    private lateinit var homeGridSeg: CompactSegmentControl
+    private lateinit var dynamicGridSeg: CompactSegmentControl
 
     private var isTwoCol: Boolean? = null
     private var topInsetPx = 0
@@ -135,11 +159,6 @@ class SettingsPage(
     private var updatingSwitch = false
 
     init {
-        val rootCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-
         headerHolder = BvComponents.createSubpageHeader(
             context = context,
             title = "设置",
@@ -147,14 +166,15 @@ class SettingsPage(
             maxWidthDp = MAX_WIDTH_DP,
             onBack = onBack,
         )
-        rootCol.addView(headerHolder.root)
+        headerHelper = CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 4)
 
         scroll.apply {
-            isVerticalScrollBarEnabled = true
+            isVerticalScrollBarEnabled = false
+            isFillViewport = true
             clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         }
-        val scrollWrap = FrameLayout(context)
+        val scrollWrap = MaxWidthFrameLayout(context, MAX_WIDTH_DP)
         contentCol.apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
@@ -176,22 +196,11 @@ class SettingsPage(
             LinearLayout.LayoutParams.WRAP_CONTENT
         ))
 
-        footerLabel.apply {
-            text = "BiliView · 第三方客户端"
-            gravity = Gravity.CENTER
-        }
-        contentCol.addView(footerLabel, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            topMargin = dp(BvTheme.Space.S20)
-            bottomMargin = dp(BvTheme.Space.S12)
-        })
-
         scrollWrap.addView(contentCol)
         scroll.addView(scrollWrap)
-        rootCol.addView(scroll)
-        addView(rootCol)
+        addView(scroll)
+        addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachScrollView(scroll)
 
         applyTheme()
         refreshDynamicDetails()
@@ -204,10 +213,13 @@ class SettingsPage(
         AccountSession.addSlotsListener(this)
         BvThemeScheduler.addListener(this)
         BvPlaybackSettings.addDockExpandedListener(this)
+        BvDockConfig.addListener(this)
         BvLogManager.addListener(this)
         applyTheme()
         refreshDynamicDetails()
-        updateColumnMode(width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+        val initW = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        applyResponsiveSpacing(initW)
+        applyColumnArrangement(initW)
     }
 
     override fun onDetachedFromWindow() {
@@ -216,22 +228,39 @@ class SettingsPage(
         AccountSession.removeSlotsListener(this)
         BvThemeScheduler.removeListener(this)
         BvPlaybackSettings.removeDockExpandedListener(this)
+        BvDockConfig.removeListener(this)
         BvLogManager.removeListener(this)
         scope.cancel()
         super.onDetachedFromWindow()
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val availW = MeasureSpec.getSize(widthMeasureSpec)
+        if (availW > 0) {
+            applyResponsiveSpacing(availW)
+            applyColumnArrangement(availW)
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0) updateColumnMode(w)
+        if (w > 0 && w != oldw) {
+            headerHelper.reset()
+            post {
+                if (isAttachedToWindow) {
+                    applyResponsiveSpacing(w)
+                    applyColumnArrangement(w)
+                    requestLayout()
+                }
+            }
+        }
     }
 
     fun applyInsets(topPx: Int, bottomPx: Int) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
-        val side = computeHorizontalPaddingPx(width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
-        headerHolder.root.setPadding(side, topPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
-        scroll.setPadding(side, dp(BvTheme.Space.S4), side, bottomPx + dp(BvTheme.Space.S24))
+        applyResponsiveSpacing(width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
     }
 
     override fun onPanelThemeChanged() {
@@ -251,8 +280,155 @@ class SettingsPage(
     }
 
     override fun canInteractivePopAt(x: Float, y: Float): Boolean {
-        val schedule = lookScheduleView ?: return true
-        return schedule.canInteractivePopAt(x, y)
+        if (playbackLoudnessView != null || lookScheduleView != null) {
+            return false
+        }
+        return true
+    }
+
+    private fun resolveActiveInlineSwipeTarget(x: Float, y: Float): Int {
+        val loud = playbackLoudnessView
+        if (loud != null && !playbackTransitioning && isWindowPointInView(playbackCardHost, x, y)) {
+            return 2
+        }
+        val sched = lookScheduleView
+        if (sched != null && !lookTransitioning && isWindowPointInView(lookCardHost, x, y)) {
+            val loc = IntArray(2)
+            sched.getLocationInWindow(loc)
+            val myLoc = IntArray(2)
+            getLocationInWindow(myLoc)
+            val sx = x + myLoc[0] - loc[0]
+            val sy = y + myLoc[1] - loc[1]
+            return if (sched.canInteractivePopAt(sx, sy)) 1 else 0
+        }
+        return if (playbackLoudnessView != null && !playbackTransitioning) 2
+        else if (lookScheduleView != null && !lookTransitioning) 1
+        else 0
+    }
+
+    private fun isWindowPointInView(target: View, localX: Float, localY: Float): Boolean {
+        if (!target.isShown) return false
+        val tLoc = IntArray(2)
+        val selfLoc = IntArray(2)
+        target.getLocationInWindow(tLoc)
+        getLocationInWindow(selfLoc)
+        val wx = localX + selfLoc[0]
+        val wy = localY + selfLoc[1]
+        return wx >= tLoc[0] && wx <= tLoc[0] + target.width && wy >= tLoc[1] && wy <= tLoc[1] + target.height
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        val hasInline = playbackLoudnessView != null || lookScheduleView != null
+        if (!hasInline) {
+            inlineSwipeTracking = false
+            inlineSwipeTargetKind = 0
+            return super.onInterceptTouchEvent(ev)
+        }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                inlineSwipeDownX = ev.x
+                inlineSwipeDownY = ev.y
+                inlineSwipeTracking = false
+                inlineSwipeLockedOut = false
+                inlineSwipeTargetKind = resolveActiveInlineSwipeTarget(ev.x, ev.y)
+                inlineSwipeTracker?.recycle()
+                inlineSwipeTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (inlineSwipeTargetKind == 0 || inlineSwipeLockedOut) return false
+                inlineSwipeTracker?.addMovement(ev)
+                val dx = ev.x - inlineSwipeDownX
+                val dy = ev.y - inlineSwipeDownY
+                val edgeZone = inlineSwipeDownX <= dp(36)
+                if (!edgeZone && kotlin.math.abs(dy) > touchSlop && kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+                    inlineSwipeLockedOut = true
+                    return false
+                }
+                if (dx > touchSlop && (edgeZone || dx > kotlin.math.abs(dy) * 1.4f)) {
+                    inlineSwipeTracking = true
+                    val isLoud = inlineSwipeTargetKind == 2
+                    val mainList = if (isLoud) playbackMainList else lookMainList
+                    val inline = if (isLoud) playbackLoudnessView else lookScheduleView
+                    mainList.animate().cancel()
+                    inline?.animate()?.cancel()
+                    mainList.setLayerType(LAYER_TYPE_HARDWARE, null)
+                    inline?.setLayerType(LAYER_TYPE_HARDWARE, null)
+                    mainList.visibility = VISIBLE
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                inlineSwipeTracker?.recycle()
+                inlineSwipeTracker = null
+                inlineSwipeTracking = false
+                inlineSwipeTargetKind = 0
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!inlineSwipeTracking) return super.onTouchEvent(event)
+        val isLoud = inlineSwipeTargetKind == 2
+        val host = if (isLoud) playbackCardHost else lookCardHost
+        val mainList = if (isLoud) playbackMainList else lookMainList
+        val inline: View = (if (isLoud) playbackLoudnessView else lookScheduleView) ?: run {
+            inlineSwipeTracking = false
+            inlineSwipeTargetKind = 0
+            return super.onTouchEvent(event)
+        }
+        val w = host.width.toFloat().coerceAtLeast(1f)
+        inlineSwipeTracker?.addMovement(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val dx = (event.x - inlineSwipeDownX).coerceAtLeast(0f)
+                val frac = (dx / w).coerceIn(0f, 1f)
+                inline.translationX = dx
+                inline.alpha = (1f - frac * 0.25f).coerceIn(0f, 1f)
+                mainList.translationX = -w * 0.25f * (1f - frac)
+                mainList.alpha = frac
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val tracker = inlineSwipeTracker
+                tracker?.computeCurrentVelocity(1000)
+                val vx = tracker?.xVelocity ?: 0f
+                tracker?.recycle()
+                inlineSwipeTracker = null
+                inlineSwipeTracking = false
+                val targetKind = inlineSwipeTargetKind
+                inlineSwipeTargetKind = 0
+                val dx = inline.translationX
+                val shouldPop = event.actionMasked == MotionEvent.ACTION_UP && (dx > w * 0.24f || vx > 600f)
+                if (shouldPop) {
+                    if (targetKind == 2) closeInlineLoudness() else closeInlineThemeSchedule()
+                } else {
+                    mainList.animate()
+                        .translationX(-w * 0.25f)
+                        .alpha(0f)
+                        .setDuration(180L)
+                        .withEndAction {
+                            mainList.visibility = GONE
+                            mainList.translationX = 0f
+                            mainList.alpha = 1f
+                            mainList.setLayerType(LAYER_TYPE_NONE, null)
+                        }
+                        .start()
+                    inline.animate()
+                        .translationX(0f)
+                        .alpha(1f)
+                        .setDuration(180L)
+                        .withEndAction {
+                            inline.setLayerType(LAYER_TYPE_NONE, null)
+                        }
+                        .start()
+                }
+                return true
+            }
+        }
+        return true
     }
 
     override fun onThemeChanged(isDark: Boolean) {
@@ -284,6 +460,10 @@ class SettingsPage(
         updatingSwitch = true
         dockExpandedSwitch.setChecked(expanded, animated = true)
         updatingSwitch = false
+    }
+
+    override fun onDockConfigChanged(config: DockCustomConfig) {
+        dockCustomizeRow.detailView.text = BvDockConfig.summaryLabel()
     }
 
     override fun onLogsChanged() {
@@ -407,7 +587,6 @@ class SettingsPage(
         lookCardHost = FrameLayout(context).apply {
             clipChildren = true
             clipToPadding = true
-            minimumHeight = dp(5 * ROW_HEIGHT_DP)
         }
         surfaceCardHosts.add(lookCardHost)
         lookMainList = LinearLayout(context).apply {
@@ -437,6 +616,16 @@ class SettingsPage(
             kind = RowKind.DISCLOSURE,
             isLast = false,
             onClick = { openBackgroundSettings() },
+        )
+
+        dockCustomizeRow = addRow(
+            card = lookMainList,
+            iconRes = R.drawable.ic_sliders_20,
+            title = "导航栏自定义",
+            detail = BvDockConfig.summaryLabel(),
+            kind = RowKind.DISCLOSURE,
+            isLast = false,
+            onClick = { openDockCustomize() },
         )
 
         val darkRow = addRow(
@@ -498,7 +687,6 @@ class SettingsPage(
         playbackCardHost = FrameLayout(context).apply {
             clipChildren = true
             clipToPadding = true
-            minimumHeight = dp(5 * ROW_HEIGHT_DP)
         }
         surfaceCardHosts.add(playbackCardHost)
         playbackMainList = LinearLayout(context).apply {
@@ -518,6 +706,26 @@ class SettingsPage(
             kind = RowKind.DISCLOSURE,
             isLast = false,
             onClick = { openInlineLoudness() },
+        )
+
+        homeGridSeg = addSegmentRow(
+            card = playbackMainList,
+            iconRes = R.drawable.ic_layout_grid_20,
+            title = "首页视频列数",
+            options = listOf(0 to "默认", 1 to "单列", 2 to "双列"),
+            initialValue = BvPlaybackSettings.homeGridColumns,
+            isLast = false,
+            onSelect = { BvPlaybackSettings.homeGridColumns = it },
+        )
+
+        dynamicGridSeg = addSegmentRow(
+            card = playbackMainList,
+            iconRes = R.drawable.ic_list_20,
+            title = "动态视频列数",
+            options = listOf(0 to "默认", 1 to "单列", 2 to "双列"),
+            initialValue = BvPlaybackSettings.dynamicGridColumns,
+            isLast = false,
+            onSelect = { BvPlaybackSettings.dynamicGridColumns = it },
         )
 
         val refreshRow = addRow(
@@ -558,7 +766,7 @@ class SettingsPage(
             isLast = false,
             onSwitchChanged = { on ->
                 BvPlaybackSettings.powerSaverMode = on
-                com.dsh.bilinative.theme.BvGlassBackdropCoordinator.invalidateAll()
+                com.dsh.bilinative.theme.BvGlassBackdropCoordinator.notifyPowerSaverChanged()
             },
         )
         powerSaverSwitch = powerRow.switchView!!
@@ -716,27 +924,257 @@ class SettingsPage(
         return holder
     }
 
+    private fun addSegmentRow(
+        card: LinearLayout,
+        iconRes: Int,
+        title: String,
+        options: List<Pair<Int, String>>,
+        initialValue: Int,
+        isLast: Boolean,
+        onSelect: (Int) -> Unit,
+    ): CompactSegmentControl {
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ROW_HEIGHT_DP)
+            setPadding(dp(BvTheme.Space.S16), 0, dp(BvTheme.Space.S16), 0)
+        }
+        val (iconBadge, iconView) = BvComponents.createIconBadge(context, iconRes, iconDp = 18, boxDp = 32)
+        row.addView(iconBadge, LinearLayout.LayoutParams(dp(32), dp(32)))
+
+        val titleView = TextView(context).apply {
+            text = title
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        row.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(BvTheme.Space.S12)
+            marginEnd = dp(BvTheme.Space.S8)
+        })
+
+        val detailView = TextView(context).apply {
+            visibility = GONE
+        }
+        val seg = CompactSegmentControl(context, options, initialValue, onSelect)
+        row.addView(seg, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val divider = View(context).apply {
+            visibility = if (isLast) GONE else VISIBLE
+        }
+        wrapper.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(ROW_HEIGHT_DP)))
+        wrapper.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+            marginStart = dp(60)
+            marginEnd = dp(BvTheme.Space.S16)
+        })
+        card.addView(wrapper)
+        rows.add(
+            SettingRowHolder(
+                root = wrapper,
+                iconBadge = iconBadge,
+                iconView = iconView,
+                titleView = titleView,
+                detailView = detailView,
+                chevronView = null,
+                switchView = null,
+                dividerView = divider,
+                kind = RowKind.DISCLOSURE,
+            ),
+        )
+        return seg
+    }
+
+    private class CompactSegmentControl(
+        context: Context,
+        private val options: List<Pair<Int, String>>,
+        private var selected: Int,
+        private val onSelect: (Int) -> Unit,
+    ) : FrameLayout(context) {
+        private val trackHost = FrameLayout(context)
+        private val selectionPill = View(context).apply {
+            isClickable = false
+            isFocusable = false
+            visibility = GONE
+        }
+        private val track = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        private val buttons = ArrayList<TextView>(options.size)
+        private var pillAnimator: ValueAnimator? = null
+        private var pillHasPlaced = false
+        private var curLeft = 0f
+        private var curWidth = 0f
+        private val spring = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+
+        init {
+            val pad = BvTheme.dp(3)
+            trackHost.setPadding(pad, pad, pad, pad)
+            trackHost.addView(selectionPill, LayoutParams(0, LayoutParams.MATCH_PARENT, Gravity.TOP or Gravity.START))
+            trackHost.addView(track, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            addView(trackHost, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+
+            val pillH = BvTheme.dp(26)
+            val padH = BvTheme.dp(10)
+            val gap = BvTheme.dp(2)
+            options.forEachIndexed { idx, (value, label) ->
+                val tv = TextView(context).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    includeFontPadding = false
+                    setPadding(padH, 0, padH, 0)
+                    minHeight = pillH
+                    setBackgroundColor(Color.TRANSPARENT)
+                    BvComponents.applyPressFeedback(this)
+                    setOnClickListener {
+                        if (selected != value) {
+                            selected = value
+                            applyTheme()
+                            placePill(animated = true)
+                            onSelect(value)
+                        }
+                    }
+                }
+                track.addView(
+                    tv,
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, pillH).apply {
+                        if (idx < options.lastIndex) marginEnd = gap
+                    },
+                )
+                buttons.add(tv)
+            }
+            track.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (pillAnimator == null) placePill(animated = false)
+            }
+            applyTheme()
+            post { placePill(animated = false) }
+        }
+
+        fun setSelected(value: Int, animated: Boolean = false) {
+            if (selected == value) return
+            selected = value
+            applyTheme()
+            placePill(animated = animated && pillHasPlaced)
+        }
+
+        fun applyTheme() {
+            trackHost.background = BvComponents.roundedBg(
+                ColorRole.ControlFill,
+                BvTheme.Radius.SEGMENT_TRACK,
+                ColorRole.CardBorder,
+            )
+            selectionPill.background = BvComponents.roundedBg(ColorRole.AccentSoft, BvTheme.Radius.INNER_CONTROL)
+            options.forEachIndexed { idx, (value, _) ->
+                val btn = buttons[idx]
+                val active = value == selected
+                btn.setBackgroundColor(Color.TRANSPARENT)
+                if (active) {
+                    BvTheme.applyText(btn, TextRole.Micro, ColorRole.AccentText)
+                    btn.typeface = BvTheme.semiboldTypeface()
+                } else {
+                    BvTheme.applyText(btn, TextRole.Micro, ColorRole.TextSecondary)
+                    btn.typeface = Typeface.DEFAULT
+                }
+            }
+        }
+
+        private fun placePill(animated: Boolean) {
+            val idx = options.indexOfFirst { it.first == selected }
+            val target = buttons.getOrNull(idx)
+            if (target == null || target.width <= 0 || target.height <= 0) {
+                selectionPill.visibility = GONE
+                return
+            }
+            val tLeft = target.left.toFloat()
+            val tWidth = target.width.toFloat().coerceAtLeast(1f)
+            val tTop = target.top
+            val tHeight = target.height.coerceAtLeast(1)
+            selectionPill.visibility = VISIBLE
+
+            if (!animated || !pillHasPlaced || BvTheme.reduceMotion || !isAttachedToWindow) {
+                pillAnimator?.cancel()
+                applyPillRect(tLeft, tTop, tWidth, tHeight)
+                pillHasPlaced = true
+                return
+            }
+
+            val sLeft = curLeft
+            val sWidth = curWidth
+            pillAnimator?.cancel()
+            pillAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 220L
+                interpolator = spring
+                addUpdateListener { a ->
+                    val f = a.animatedFraction
+                    applyPillRect(sLeft + (tLeft - sLeft) * f, tTop, sWidth + (tWidth - sWidth) * f, tHeight)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        if (pillAnimator === animation) pillAnimator = null
+                    }
+                })
+                start()
+            }
+        }
+
+        private fun applyPillRect(left: Float, top: Int, widthPx: Float, heightPx: Int) {
+            curLeft = left
+            curWidth = widthPx
+            val wInt = widthPx.toInt().coerceAtLeast(1)
+            val lp = selectionPill.layoutParams as? LayoutParams
+                ?: LayoutParams(wInt, heightPx, Gravity.TOP or Gravity.START)
+            if (lp.width != wInt || lp.height != heightPx || lp.topMargin != top) {
+                lp.width = wInt
+                lp.height = heightPx
+                lp.topMargin = top
+                lp.leftMargin = 0
+                selectionPill.layoutParams = lp
+            }
+            selectionPill.translationX = left
+        }
+    }
+
     private fun animateCardHostHeight(host: FrameLayout, targetView: View, durationMs: Long = 240L) {
         val hostLp = host.layoutParams ?: return
         val w = host.width.takeIf { it > 0 } ?: return
-        val startH = host.height.coerceAtLeast(dp(5 * ROW_HEIGHT_DP))
+        val startH = host.height.coerceAtLeast(1)
         targetView.measure(
             MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
         )
-        val targetH = maxOf(dp(5 * ROW_HEIGHT_DP), targetView.measuredHeight)
+        val targetH = targetView.measuredHeight.coerceAtLeast(1)
+        val prevAnim = if (host === lookCardHost) lookHeightAnimator else playbackHeightAnimator
+        prevAnim?.cancel()
         hostLp.height = startH
         host.layoutParams = hostLp
-        if (startH == targetH) return
-        ValueAnimator.ofInt(startH, targetH).apply {
+        if (startH == targetH) {
+            hostLp.height = LayoutParams.WRAP_CONTENT
+            host.layoutParams = hostLp
+            return
+        }
+        val anim = ValueAnimator.ofInt(startH, targetH).apply {
             duration = durationMs
             interpolator = DecelerateInterpolator(2f)
-            addUpdateListener { anim ->
-                hostLp.height = anim.animatedValue as Int
+            var cancelled = false
+            addUpdateListener { a ->
+                hostLp.height = a.animatedValue as Int
                 host.layoutParams = hostLp
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) { cancelled = true }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (!cancelled) {
+                        hostLp.height = LayoutParams.WRAP_CONTENT
+                        host.layoutParams = hostLp
+                    }
+                }
+            })
             start()
         }
+        if (host === lookCardHost) lookHeightAnimator = anim else playbackHeightAnimator = anim
     }
 
     private fun pushInlineSubview(
@@ -758,9 +1196,11 @@ class SettingsPage(
         }
 
         setTransitioning(true)
+        mainList.setLayerType(LAYER_TYPE_HARDWARE, null)
+        inline.setLayerType(LAYER_TYPE_HARDWARE, null)
         animateCardHostHeight(host, inline, 240L)
-        mainList.animate().cancel()
-        inline.animate().cancel()
+        mainList.animate().setListener(null).cancel()
+        inline.animate().setListener(null).cancel()
         inline.translationX = w
         inline.alpha = 0f
         mainList.animate()
@@ -768,6 +1208,9 @@ class SettingsPage(
             .alpha(0f)
             .setDuration(240L)
             .setInterpolator(DecelerateInterpolator(2f))
+            .withEndAction {
+                mainList.setLayerType(LAYER_TYPE_NONE, null)
+            }
             .start()
         inline.animate()
             .translationX(0f)
@@ -775,15 +1218,12 @@ class SettingsPage(
             .setDuration(240L)
             .setInterpolator(DecelerateInterpolator(2f))
             .withEndAction {
+                inline.setLayerType(LAYER_TYPE_NONE, null)
                 setTransitioning(false)
                 if (isStillActive()) {
                     mainList.visibility = GONE
                     mainList.translationX = 0f
                     mainList.alpha = 1f
-                    host.layoutParams?.let { lp ->
-                        lp.height = LayoutParams.WRAP_CONTENT
-                        host.layoutParams = lp
-                    }
                 }
             }
             .start()
@@ -798,6 +1238,8 @@ class SettingsPage(
     ) {
         val w = host.width.takeIf { it > 0 }?.toFloat() ?: dp(420).toFloat()
         if (BvTheme.reduceMotion || w <= 0f) {
+            mainList.setLayerType(LAYER_TYPE_NONE, null)
+            inline.setLayerType(LAYER_TYPE_NONE, null)
             host.removeView(inline)
             onRemoved()
             mainList.visibility = VISIBLE
@@ -811,31 +1253,38 @@ class SettingsPage(
         }
 
         setTransitioning(true)
+        mainList.setLayerType(LAYER_TYPE_HARDWARE, null)
+        inline.setLayerType(LAYER_TYPE_HARDWARE, null)
         animateCardHostHeight(host, mainList, 240L)
-        mainList.animate().cancel()
-        inline.animate().cancel()
+        mainList.animate().setListener(null).cancel()
+        inline.animate().setListener(null).cancel()
         mainList.visibility = VISIBLE
-        mainList.translationX = -w * 0.25f
-        mainList.alpha = 0f
+        val curX = inline.translationX.coerceIn(0f, w)
+        val curFrac = (curX / w).coerceIn(0f, 1f)
+        if (curFrac <= 0.01f) {
+            mainList.translationX = -w * 0.25f
+            mainList.alpha = 0f
+        }
+        val remMs = ((1f - curFrac) * 240f).toLong().coerceIn(110L, 240L)
         mainList.animate()
             .translationX(0f)
             .alpha(1f)
-            .setDuration(240L)
+            .setDuration(remMs)
             .setInterpolator(DecelerateInterpolator(2f))
+            .withEndAction {
+                mainList.setLayerType(LAYER_TYPE_NONE, null)
+            }
             .start()
         inline.animate()
             .translationX(w)
             .alpha(0f)
-            .setDuration(240L)
+            .setDuration(remMs)
             .setInterpolator(DecelerateInterpolator(2f))
             .withEndAction {
+                inline.setLayerType(LAYER_TYPE_NONE, null)
                 setTransitioning(false)
                 host.removeView(inline)
                 onRemoved()
-                host.layoutParams?.let { lp ->
-                    lp.height = LayoutParams.WRAP_CONTENT
-                    host.layoutParams = lp
-                }
             }
             .start()
     }
@@ -846,6 +1295,18 @@ class SettingsPage(
             context = context,
             onBack = { closeInlineThemeSchedule() },
             inlineCardMode = true,
+            onContentHeightChanged = {
+                lookHeightAnimator?.cancel()
+                lookHeightAnimator = null
+                if (!lookTransitioning) {
+                    lookCardHost.layoutParams?.let { lp ->
+                        if (lp.height != LayoutParams.WRAP_CONTENT) {
+                            lp.height = LayoutParams.WRAP_CONTENT
+                            lookCardHost.layoutParams = lp
+                        }
+                    }
+                }
+            },
         )
         lookScheduleView = inline
         pushInlineSubview(
@@ -918,6 +1379,17 @@ class SettingsPage(
         }
     }
 
+    private fun openDockCustomize() {
+        val nav = parent as? NavigationHostView ?: return
+        val page = DockCustomizePage(
+            context = context,
+            onBack = { nav.pop(animated = true) },
+        ).apply {
+            applyInsets(topInsetPx, bottomInsetPx)
+        }
+        nav.push(page, animated = true)
+    }
+
     private fun confirmClearImageCache() {
         BvDialog.confirm(
             context = context,
@@ -961,6 +1433,7 @@ class SettingsPage(
         diagnosticsRow.detailView.text = formatDiagnosticsDetail()
         themeScheduleRow.detailView.text = BvThemeScheduler.currentSummaryTitle()
         backgroundRow.detailView.text = BvBackgroundManager.currentModeTitle()
+        dockCustomizeRow.detailView.text = BvDockConfig.summaryLabel()
         volumeBalanceRow.detailView.text = labelForLoudness(BvPlaybackSettings.loudnessMode)
 
         updatingSwitch = true
@@ -970,6 +1443,8 @@ class SettingsPage(
         autoRefreshSwitch.setChecked(BvPlaybackSettings.autoRefreshHome, animated = false)
         backgroundPlaybackSwitch.setChecked(BvPlaybackSettings.backgroundPlayEnabled, animated = false)
         powerSaverSwitch.setChecked(BvPlaybackSettings.powerSaverMode, animated = false)
+        homeGridSeg.setSelected(BvPlaybackSettings.homeGridColumns, animated = false)
+        dynamicGridSeg.setSelected(BvPlaybackSettings.dynamicGridColumns, animated = false)
         updatingSwitch = false
     }
 
@@ -1007,19 +1482,23 @@ class SettingsPage(
         }
     }
 
-    private fun updateColumnMode(widthPx: Int) {
+    private fun applyResponsiveSpacing(widthPx: Int) {
         if (widthPx <= 0) return
         val side = computeHorizontalPaddingPx(widthPx)
-        headerHolder.root.setPadding(side, topInsetPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
-        scroll.setPadding(side, dp(BvTheme.Space.S4), side, bottomInsetPx + dp(BvTheme.Space.S24))
-        val targetW = minOf(dp(MAX_WIDTH_DP), (widthPx - side * 2).coerceAtLeast(dp(260)))
-        (contentCol.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.width != targetW) {
-                lp.width = targetW
-                contentCol.layoutParams = lp
-            }
+        val wantHeaderTop = topInsetPx + dp(BvTheme.Space.S12)
+        val wantHeaderBottom = dp(BvTheme.Space.S8)
+        if (headerHolder.root.paddingLeft != side || headerHolder.root.paddingTop != wantHeaderTop || headerHolder.root.paddingBottom != wantHeaderBottom) {
+            headerHolder.root.setPadding(side, wantHeaderTop, side, wantHeaderBottom)
         }
+        val wantScrollTop = headerHelper.desiredTopPaddingPx()
+        val wantScrollBottom = bottomInsetPx + dp(BvTheme.Space.S24)
+        if (scroll.paddingLeft != side || scroll.paddingTop != wantScrollTop || scroll.paddingBottom != wantScrollBottom) {
+            scroll.setPadding(side, wantScrollTop, side, wantScrollBottom)
+        }
+    }
 
+    private fun applyColumnArrangement(widthPx: Int) {
+        if (widthPx <= 0) return
         val twoCol = widthPx >= dp(TWO_COL_BREAKPOINT_DP)
         if (isTwoCol == twoCol) return
         isTwoCol = twoCol
@@ -1047,10 +1526,7 @@ class SettingsPage(
     }
 
     private fun applyTheme() {
-        setBackgroundColor(
-            if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT
-            else BvTheme.color(ColorRole.Background)
-        )
+        BvBackgroundManager.applyOpaquePageBackdrop(this)
         BvComponents.applySubpageHeaderTheme(headerHolder)
 
         sectionHeaders.forEach { BvTheme.applyText(it, TextRole.CommentMeta, ColorRole.TextSecondary) }
@@ -1058,6 +1534,8 @@ class SettingsPage(
         surfaceCardHosts.forEach { BvComponents.styleSurfaceCard(it, BvTheme.Radius.SURFACE) }
         lookScheduleView?.applyTheme()
         playbackLoudnessView?.applyTheme()
+        homeGridSeg.applyTheme()
+        dynamicGridSeg.applyTheme()
 
         val sepColor = BvTheme.color(ColorRole.Separator)
         rows.forEach { r ->
@@ -1088,8 +1566,6 @@ class SettingsPage(
             r.switchView?.applyTheme()
             r.dividerView.setBackgroundColor(sepColor)
         }
-
-        BvTheme.applyText(footerLabel, TextRole.Micro, ColorRole.TextTertiary)
     }
 
     private fun dp(v: Int): Int = BvTheme.dp(v)

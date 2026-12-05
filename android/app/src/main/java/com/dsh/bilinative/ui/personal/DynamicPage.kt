@@ -3,6 +3,7 @@ package com.dsh.bilinative.ui.personal
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -13,6 +14,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -38,6 +40,7 @@ import com.dsh.bilinative.ui.common.BvComponents
 import com.dsh.bilinative.ui.common.PanelNavigationHost
 import com.dsh.bilinative.ui.common.StateOverlayView
 import com.dsh.bilinative.ui.feed.VideoCardView
+import com.dsh.bilinative.ui.player.BvPlaybackSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,7 +67,21 @@ class DynamicPage(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val mainWrap = LinearLayout(context)
+    private val mainWrap = object : FrameLayout(context) {
+        override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+            if (child === splitHost && !wideSplit && compactTabBar.visibility == VISIBLE) {
+                val clipTop = (compactTabBar.bottom + compactTabBar.translationY).coerceIn(0f, height.toFloat())
+                if (clipTop > 0.5f) {
+                    val save = canvas.save()
+                    canvas.clipRect(0f, clipTop, width.toFloat(), height.toFloat())
+                    val drew = super.drawChild(canvas, child, drawingTime)
+                    canvas.restoreToCount(save)
+                    return drew
+                }
+            }
+            return super.drawChild(canvas, child, drawingTime)
+        }
+    }
 
     // Narrow 42dp 50/50 segment bar with 28x2.5dp pink underline
     private val compactTabBar = FrameLayout(context)
@@ -123,13 +140,28 @@ class DynamicPage(
     private var autoBackfillCount = 0
     private var topInsetPx = 0
     private var bottomReservePx = 0
+    private var lastWidthDp = resources.configuration.screenWidthDp.toFloat()
+    private var lastHeightDp = resources.configuration.screenHeightDp.toFloat()
+    private var expectedCoverW = 0
+    private var expectedCoverH = 0
     private var wideSplit = true
     private var compactTab = 0 // 0=视频, 1=动态
     private var pageOffset = 0f // 0f..1f in compact mode
     private var tabAnimator: ValueAnimator? = null
+    private var compactTabHidden = false
+    private var compactHideAccumPx = 0
+    private val headerSpring = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    private val gridColumnsListener = BvPlaybackSettings.GridColumnsListener {
+        post {
+            if (isAttachedToWindow) {
+                updateLayoutMetrics(lastWidthDp, lastHeightDp, topInsetPx, bottomReservePx)
+            }
+        }
+    }
 
     init {
-        mainWrap.orientation = LinearLayout.VERTICAL
+        mainWrap.clipChildren = true
+        mainWrap.clipToPadding = true
 
         // Compact 42dp segment bar
         compactTabRow.orientation = LinearLayout.HORIZONTAL
@@ -159,12 +191,14 @@ class DynamicPage(
         compactTabBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (!wideSplit) positionCompactIndicator(pageOffset)
         }
-        mainWrap.addView(compactTabBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(42)))
 
         // Left: Videos (full-bleed list + compact floating frosted pill)
         videoSwipe.clipToPadding = false
         videoFrame.clipToPadding = false
-        videoSwipe.setOnRefreshListener { loadFeed(reset = true) }
+        videoSwipe.setOnRefreshListener {
+            setCompactTabHidden(false, animated = true)
+            loadFeed(reset = true)
+        }
         videoRecycler.apply {
             layoutManager = videoLayoutManager
             adapter = videoAdapter
@@ -173,12 +207,14 @@ class DynamicPage(
             setHasFixedSize(true)
             itemAnimator = null
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addItemDecoration(videoSpacing)
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     BvGlassBackdropCoordinator.notifyContentScrolled(dy)
                     val offset = rv.computeVerticalScrollOffset()
                     updateHeaderPillForOffset(videoHeaderPillView, offset)
+                    handleCompactBarScroll(rv, dy, offset)
                     if (dy <= 0 || loading || !hasMore) return
                     val last = videoLayoutManager.findLastVisibleItemPosition()
                     if (last >= videoEntries.size - 4) loadFeed(reset = false)
@@ -186,6 +222,7 @@ class DynamicPage(
 
                 override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        compactHideAccumPx = 0
                         BvGlassBackdropCoordinator.notifyScrollIdle()
                     }
                 }
@@ -232,13 +269,17 @@ class DynamicPage(
         // Right: Dynamics (full-bleed list + compact floating frosted pill)
         dynSwipe.clipToPadding = false
         dynFrame.clipToPadding = false
-        dynSwipe.setOnRefreshListener { loadFeed(reset = true) }
+        dynSwipe.setOnRefreshListener {
+            setCompactTabHidden(false, animated = true)
+            loadFeed(reset = true)
+        }
         dynRecycler.apply {
             layoutManager = dynLayoutManager
             adapter = dynAdapter
             setItemViewCacheSize(6)
             itemAnimator = null
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addItemDecoration(object : RecyclerView.ItemDecoration() {
                 override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: RecyclerView.State) {
                     val side = BvTheme.dp(14)
@@ -253,6 +294,7 @@ class DynamicPage(
                     BvGlassBackdropCoordinator.notifyContentScrolled(dy)
                     val offset = rv.computeVerticalScrollOffset()
                     updateHeaderPillForOffset(dynHeaderPillView, offset)
+                    handleCompactBarScroll(rv, dy, offset)
                     if (dy <= 0 || loading || !hasMore) return
                     val last = dynLayoutManager.findLastVisibleItemPosition()
                     if (last >= feedItems.size - 3) loadFeed(reset = false)
@@ -260,6 +302,7 @@ class DynamicPage(
 
                 override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        compactHideAccumPx = 0
                         BvGlassBackdropCoordinator.notifyScrollIdle()
                     }
                 }
@@ -304,7 +347,8 @@ class DynamicPage(
         )
         dynamicNav.setRoot(dynRootCol, uniqueKey = "dynamic_root")
 
-        mainWrap.addView(splitHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        mainWrap.addView(splitHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        mainWrap.addView(compactTabBar, LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(42), Gravity.TOP))
         addView(mainWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // Guest CTA
@@ -342,9 +386,14 @@ class DynamicPage(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) {
+        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
             val d = resources.displayMetrics.density
-            updateLayoutMetrics(w / d, h / d, topInsetPx, bottomReservePx)
+            post {
+                if (isAttachedToWindow) {
+                    updateLayoutMetrics(w / d, h / d, topInsetPx, bottomReservePx)
+                    requestLayout()
+                }
+            }
         }
     }
 
@@ -356,6 +405,8 @@ class DynamicPage(
     }
 
     fun updateLayoutMetrics(widthDp: Float, heightDp: Float, topPx: Int, bottomPx: Int) {
+        lastWidthDp = widthDp
+        lastHeightDp = heightDp
         topInsetPx = topPx
         bottomReservePx = bottomPx
         rebuildLayout(widthDp, heightDp)
@@ -381,32 +432,126 @@ class DynamicPage(
                 }
             }
         } else {
-            mainWrap.setPadding(0, topPx, 0, 0)
+            mainWrap.setPadding(0, 0, 0, 0)
+            (compactTabBar.layoutParams as? LayoutParams)?.let { lp ->
+                if (lp.topMargin != topPx) {
+                    lp.topMargin = topPx
+                    compactTabBar.layoutParams = lp
+                }
+            }
             val sidePad = BvTheme.dp(12)
-            videoRecycler.setPadding(sidePad, BvTheme.dp(4), sidePad, bottomPx + BvTheme.dp(16))
-            dynRecycler.setPadding(0, BvTheme.dp(4), 0, bottomPx + BvTheme.dp(16))
-            videoSwipe.setProgressViewOffset(false, BvTheme.dp(8), BvTheme.dp(56))
-            dynSwipe.setProgressViewOffset(false, BvTheme.dp(8), BvTheme.dp(56))
+            val barPad = topPx + BvTheme.dp(42)
+            videoRecycler.setPadding(sidePad, barPad + BvTheme.dp(6), sidePad, bottomPx + BvTheme.dp(16))
+            dynRecycler.setPadding(0, barPad + BvTheme.dp(6), 0, bottomPx + BvTheme.dp(16))
+            videoSwipe.setProgressViewOffset(false, barPad + BvTheme.dp(8), barPad + BvTheme.dp(56))
+            dynSwipe.setProgressViewOffset(false, barPad + BvTheme.dp(8), barPad + BvTheme.dp(56))
+            if (compactTabHidden) {
+                compactTabBar.translationY = -barPad.toFloat()
+            }
         }
         for (i in 0 until dynamicNav.childCount) {
             val child = dynamicNav.getChildAt(i)
             if (child !== dynRootCol) {
-                child.setPadding(0, if (wideSplit) topPx else 0, 0, 0)
+                child.setPadding(0, topPx, 0, 0)
             }
         }
-        val cols = when {
-            wideSplit -> 2
-            widthDp < 520f -> 1
-            else -> 2
+        val customCols = BvPlaybackSettings.dynamicGridColumns
+        val cols = if (customCols in 1..2) {
+            customCols
+        } else {
+            when {
+                wideSplit -> 2
+                widthDp < 520f -> 1
+                else -> 2
+            }
         }
-        if (videoLayoutManager.spanCount != cols) {
+        val totalW = if (width > 0) width else BvTheme.dp(widthDp.toInt())
+        val paneW = if (wideSplit) ((totalW - 1) * 0.52f).toInt() else totalW
+        val sidePad = BvTheme.dp(if (wideSplit) 14 else 12)
+        val usableW = (paneW - sidePad * 2 - BvTheme.dp(12) * (cols - 1)).coerceAtLeast(160)
+        val cardW = usableW / cols
+        val cardH = (cardW * 9f / 16f).toInt().coerceAtLeast(90)
+        val coverChanged = expectedCoverW != cardW || expectedCoverH != cardH
+        expectedCoverW = cardW
+        expectedCoverH = cardH
+
+        val colsChanged = videoLayoutManager.spanCount != cols
+        if (colsChanged || coverChanged) {
             videoLayoutManager.spanCount = cols
             videoSpacing.cols = cols
+            for (i in 0 until videoRecycler.childCount) {
+                (videoRecycler.getChildAt(i) as? VideoCardView)?.setExpectedCoverSize(cardW, cardH)
+            }
             videoRecycler.invalidateItemDecorations()
+            if (colsChanged && videoEntries.isNotEmpty()) {
+                videoAdapter.notifyDataSetChanged()
+            }
         }
         for (i in 0 until dynRecycler.childCount) {
             (dynRecycler.getChildAt(i) as? DynamicCardView)?.setConstrainedMaxWidthDp(if (wideSplit) 0 else 820)
         }
+    }
+
+    private fun handleCompactBarScroll(rv: RecyclerView, dy: Int, offset: Int) {
+        if (wideSplit || guestCard.visibility == VISIBLE || dynamicNav.depth > 1) return
+        val lm = rv.layoutManager as? LinearLayoutManager
+        val atTop = (lm != null && lm.findFirstVisibleItemPosition() <= 0 && offset <= BvTheme.dp(16)) ||
+            (!rv.canScrollVertically(-1) && offset <= BvTheme.dp(16))
+        if (atTop) {
+            compactHideAccumPx = 0
+            setCompactTabHidden(false, animated = true)
+            return
+        }
+        if (!compactTabHidden && dy > 0) {
+            compactHideAccumPx += dy
+            if (offset > BvTheme.dp(36) && compactHideAccumPx >= BvTheme.dp(24)) {
+                compactHideAccumPx = 0
+                setCompactTabHidden(true, animated = true)
+            }
+        } else if (dy <= 0) {
+            compactHideAccumPx = 0
+        }
+    }
+
+    private fun setCompactTabHidden(hidden: Boolean, animated: Boolean) {
+        if (compactTabHidden == hidden) return
+        compactTabHidden = hidden
+        compactTabBar.animate().setListener(null).setUpdateListener(null).cancel()
+        if (wideSplit) {
+            compactTabBar.visibility = GONE
+            compactTabBar.translationY = 0f
+            compactTabBar.alpha = 1f
+            mainWrap.invalidate()
+            return
+        }
+        val barH = compactTabBar.height.takeIf { it > 0 } ?: BvTheme.dp(42)
+        val targetY = if (hidden) -(topInsetPx + barH).toFloat() else 0f
+        val targetAlpha = if (hidden) 0f else 1f
+        if (!hidden) {
+            compactTabBar.visibility = VISIBLE
+        }
+        compactTabBar.isEnabled = !hidden
+        if (!animated || BvTheme.reduceMotion || !isAttachedToWindow) {
+            compactTabBar.translationY = targetY
+            compactTabBar.alpha = targetAlpha
+            compactTabBar.visibility = if (hidden) INVISIBLE else VISIBLE
+            mainWrap.invalidate()
+            return
+        }
+        compactTabBar.animate()
+            .translationY(targetY)
+            .alpha(targetAlpha)
+            .setDuration(BvTheme.Motion.FADE_MS)
+            .setInterpolator(headerSpring)
+            .setUpdateListener { mainWrap.invalidate() }
+            .withEndAction {
+                compactTabBar.animate().setUpdateListener(null)
+                if (compactTabHidden && !wideSplit) {
+                    compactTabBar.visibility = INVISIBLE
+                }
+                mainWrap.invalidate()
+            }
+            .start()
     }
 
     private fun updateHeaderPillForOffset(pill: BvGlassView, offsetPx: Int) {
@@ -435,7 +580,7 @@ class DynamicPage(
     }
 
     private fun rebuildLayout(widthDp: Float, heightDp: Float) {
-        val wantWide = !(heightDp > widthDp) && widthDp >= 760f
+        val wantWide = !(heightDp > widthDp) && widthDp >= 640f
         if (splitHost.childCount > 0 && wantWide == wideSplit) {
             updateFloatingHeaderPillsVisibility()
             return
@@ -452,6 +597,7 @@ class DynamicPage(
         dynamicNav.translationX = 0f
 
         if (wantWide) {
+            setCompactTabHidden(false, animated = false)
             compactTabBar.visibility = GONE
             videoCol.visibility = VISIBLE
             dynamicNav.visibility = VISIBLE
@@ -468,7 +614,7 @@ class DynamicPage(
             )
             splitHost.addView(dynamicNav, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 0.48f))
         } else {
-            compactTabBar.visibility = VISIBLE
+            compactTabBar.visibility = if (compactTabHidden) INVISIBLE else VISIBLE
             updateFloatingHeaderPillsVisibility()
             videoCol.visibility = VISIBLE
             dynamicNav.visibility = VISIBLE
@@ -481,9 +627,14 @@ class DynamicPage(
         }
     }
 
-    private fun selectCompactTab(idx: Int, animated: Boolean) {
+    private fun selectCompactTab(idx: Int, animated: Boolean, keepHiddenIfScrolled: Boolean = false) {
         compactTab = idx.coerceIn(0, 1)
         updateCompactTabColors()
+        val targetRv = if (compactTab == 0) videoRecycler else dynRecycler
+        val targetAtTop = !targetRv.canScrollVertically(-1) || targetRv.computeVerticalScrollOffset() <= BvTheme.dp(16)
+        if (!keepHiddenIfScrolled || targetAtTop) {
+            setCompactTabHidden(false, animated = true)
+        }
         if (wideSplit) return
         animateCompactOffsetTo(compactTab.toFloat(), animated)
     }
@@ -573,6 +724,8 @@ class DynamicPage(
             showGuestMode()
         }
     }
+
+    fun hasPushedDetail(): Boolean = dynamicNav.depth > 1
 
     fun onBackPressed(): Boolean {
         val top = dynamicNav.topView()
@@ -705,13 +858,13 @@ class DynamicPage(
             inlineMode = true,
             onOpenUrl = onOpenUrl,
             onPushReplyPanel = { replyPanel ->
-                replyPanel.setPadding(0, if (wideSplit) topInsetPx else 0, 0, 0)
+                replyPanel.setPadding(0, topInsetPx, 0, 0)
                 dynamicNav.push(replyPanel)
             },
             onPopReplyPanel = { dynamicNav.pop(animated = true) },
             scrollToComments = scrollToComments,
         ).apply {
-            setPadding(0, if (wideSplit) topInsetPx else 0, 0, 0)
+            setPadding(0, topInsetPx, 0, 0)
         }
         dynamicNav.push(inlineDetail)
     }
@@ -721,6 +874,7 @@ class DynamicPage(
         val bgColor = if (hasWall) Color.TRANSPARENT else BvTheme.color(ColorRole.Background)
         setBackgroundColor(bgColor)
         mainWrap.setBackgroundColor(Color.TRANSPARENT)
+        compactTabBar.setBackgroundColor(if (hasWall) Color.TRANSPARENT else BvTheme.color(ColorRole.Background))
         splitHost.setBackgroundColor(Color.TRANSPARENT)
         videoCol.setBackgroundColor(Color.TRANSPARENT)
         dynRootCol.setBackgroundColor(bgColor)
@@ -772,7 +926,14 @@ class DynamicPage(
         videoRecycler.setItemViewCacheSize(6)
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        BvPlaybackSettings.addGridColumnsListener(gridColumnsListener)
+        updateLayoutMetrics(lastWidthDp, lastHeightDp, topInsetPx, bottomReservePx)
+    }
+
     override fun onDetachedFromWindow() {
+        BvPlaybackSettings.removeGridColumnsListener(gridColumnsListener)
         tabAnimator?.cancel()
         scope.cancel()
         super.onDetachedFromWindow()
@@ -888,7 +1049,7 @@ class DynamicPage(
                         pageOffset >= 0.35f -> 1
                         else -> 0
                     }
-                    selectCompactTab(nextTab, animated = true)
+                    selectCompactTab(nextTab, animated = true, keepHiddenIfScrolled = true)
                     return true
                 }
             }
@@ -909,6 +1070,9 @@ class DynamicPage(
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val (card, pubTime) = videoEntries[position]
             val view = holder.itemView as VideoCardView
+            if (expectedCoverW > 0 && expectedCoverH > 0) {
+                view.setExpectedCoverSize(expectedCoverW, expectedCoverH)
+            }
             view.bind(
                 item = card,
                 mode = VideoCardView.DisplayMode.DYNAMIC_VIDEO,

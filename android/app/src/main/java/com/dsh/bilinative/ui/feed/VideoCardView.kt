@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
@@ -21,6 +22,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -60,6 +62,8 @@ class VideoCardView(context: Context) : ViewGroup(context) {
     }
 
     companion object {
+        const val PAYLOAD_SELECTION = "payload_selection"
+        private val SPRING_OUT = PathInterpolator(0.22f, 1f, 0.36f, 1f)
         private val widthCache = LruCache<String, Int>(600)
 
         private var cachedDarkSkeletonTheme: Boolean? = null
@@ -198,6 +202,7 @@ class VideoCardView(context: Context) : ViewGroup(context) {
     private var onClickItem: ((VideoCardItem) -> Unit)? = null
     private var onDislikeItem: ((VideoCardItem) -> Unit)? = null
     private var onRemoveItem: ((VideoCardItem) -> Unit)? = null
+    private var onLongPressItem: ((VideoCardItem) -> Unit)? = null
 
     private var appliedThemeDark: Boolean? = null
     private var darkGlassOverride = false
@@ -215,12 +220,23 @@ class VideoCardView(context: Context) : ViewGroup(context) {
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var pressedVisual = false
 
+    private val blurSrcRect = Rect()
+    private val blurDstRect = Rect()
+    private val fastCoverPaint = Paint()
+    private val fastSkeletonPaint = Paint().apply { style = Paint.Style.FILL }
+
     init {
         isClickable = true
         isFocusable = true
         setupTouchHandling()
 
         coverView.scaleType = ImageView.ScaleType.CENTER_CROP
+        coverView.clipToOutline = true
+        coverView.outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(v: View, outline: android.graphics.Outline) {
+                outline.setRoundRect(0, 0, v.width, v.height, BvTheme.dpF(BvTheme.Radius.COVER))
+            }
+        }
         addView(coverView)
 
         coverSelectionRing.visibility = GONE
@@ -414,26 +430,43 @@ class VideoCardView(context: Context) : ViewGroup(context) {
             }
         }
         setOnLongClickListener {
-            val item = currentItem
+            val item = currentItem ?: return@setOnLongClickListener false
+            if (isSkeletonMode || editMode || isNotInterestedOverlayVisible) {
+                return@setOnLongClickListener false
+            }
             val coverH = (width * 9f / 16f).toInt().coerceAtLeast(1)
             val inCover = lastTouchY <= coverH.toFloat()
-            if (!isSkeletonMode &&
-                !editMode &&
-                item != null &&
-                currentMode == DisplayMode.RECOMMEND &&
-                onDislikeItem != null &&
-                !isNotInterestedOverlayVisible &&
-                inCover
-            ) {
+            if (currentMode == DisplayMode.RECOMMEND && onDislikeItem != null && inCover) {
                 setPressedVisual(false)
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 onNotInterestedOverlayWillShow?.invoke(this)
                 showDislikeOverlay(animated = true)
                 true
+            } else if (onLongPressItem != null) {
+                setPressedVisual(false)
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                playLongPressPulse()
+                onLongPressItem?.invoke(item)
+                true
             } else {
                 false
             }
         }
+    }
+
+    private fun playLongPressPulse() {
+        if (BvTheme.reduceMotion || !isAttachedToWindow) return
+        animate().cancel()
+        scaleX = 0.96f
+        scaleY = 0.96f
+        alpha = 0.92f
+        animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(SPRING_OUT)
+            .start()
     }
 
     private fun setPressedVisual(pressed: Boolean) {
@@ -485,6 +518,7 @@ class VideoCardView(context: Context) : ViewGroup(context) {
         onClick: (VideoCardItem) -> Unit,
         onDislike: ((VideoCardItem) -> Unit)? = null,
         onRemove: ((VideoCardItem) -> Unit)? = null,
+        onLongPress: ((VideoCardItem) -> Unit)? = null,
     ) {
         val wasSkeleton = isSkeletonMode
         val prevBvid = currentItem?.bvid
@@ -494,6 +528,7 @@ class VideoCardView(context: Context) : ViewGroup(context) {
         onClickItem = onClick
         onDislikeItem = onDislike
         onRemoveItem = onRemove
+        onLongPressItem = onLongPress
         watchProgress = progressFraction
         editMode = editing
         itemSelected = selected
@@ -516,7 +551,7 @@ class VideoCardView(context: Context) : ViewGroup(context) {
                 rawUrl = item.coverUrl,
                 widthPx = wDecode,
                 heightPx = hDecode,
-                cornerRadiusPx = BvTheme.dpF(BvTheme.Radius.COVER),
+                cornerRadiusPx = 0f,
                 placeholder = getSkeletonDrawable(),
             )
         }
@@ -662,9 +697,7 @@ class VideoCardView(context: Context) : ViewGroup(context) {
         scrimView.visibility = if (showScrim) VISIBLE else GONE
 
         removeButton.visibility = if (onRemove != null && !editing) VISIBLE else GONE
-        selectionBadge.visibility = if (editing) VISIBLE else GONE
-        selectionCheckIcon.visibility = if (editing && selected) VISIBLE else GONE
-        coverSelectionRing.visibility = if (editing && selected) VISIBLE else GONE
+        applySelectionStateVisual(editing = editing, selected = selected, animated = false)
 
         applyThemeIfNeeded(
             force = wasSkeleton,
@@ -675,6 +708,88 @@ class VideoCardView(context: Context) : ViewGroup(context) {
         updateSelectionAppearance()
         if (width > 0 && height > 0) {
             layoutChildrenForSize(width, height)
+        }
+    }
+
+    fun updateSelectionState(editing: Boolean, selected: Boolean, animated: Boolean) {
+        val wasEditing = editMode
+        val wasSelected = itemSelected
+        editMode = editing
+        itemSelected = selected
+        removeButton.visibility = if (onRemoveItem != null && !editing) VISIBLE else GONE
+        updateSelectionAppearance()
+        if (width > 0 && height > 0) {
+            layoutChildrenForSize(width, height)
+        }
+        applySelectionStateVisual(
+            editing = editing,
+            selected = selected,
+            animated = animated && (wasEditing != editing || wasSelected != selected),
+        )
+    }
+
+    private fun applySelectionStateVisual(editing: Boolean, selected: Boolean, animated: Boolean) {
+        selectionBadge.animate().cancel()
+        selectionCheckIcon.animate().cancel()
+        coverSelectionRing.animate().cancel()
+        if (!animated || BvTheme.reduceMotion || !isAttachedToWindow) {
+            selectionBadge.visibility = if (editing) VISIBLE else GONE
+            selectionBadge.alpha = if (editing) 1f else 0f
+            selectionBadge.scaleX = 1f
+            selectionBadge.scaleY = 1f
+            selectionCheckIcon.visibility = if (editing && selected) VISIBLE else GONE
+            selectionCheckIcon.scaleX = 1f
+            selectionCheckIcon.scaleY = 1f
+            coverSelectionRing.visibility = if (editing && selected) VISIBLE else GONE
+            coverSelectionRing.alpha = if (editing && selected) 1f else 0f
+            return
+        }
+        if (editing) {
+            if (selectionBadge.visibility != VISIBLE) {
+                selectionBadge.visibility = VISIBLE
+                selectionBadge.alpha = 0f
+                selectionBadge.scaleX = 0.72f
+                selectionBadge.scaleY = 0.72f
+            }
+            selectionBadge.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(BvTheme.Motion.RELEASE_MS)
+                .setInterpolator(SPRING_OUT)
+                .start()
+            if (selected) {
+                if (selectionCheckIcon.visibility != VISIBLE) {
+                    selectionCheckIcon.visibility = VISIBLE
+                    selectionCheckIcon.scaleX = 0.6f
+                    selectionCheckIcon.scaleY = 0.6f
+                }
+                selectionCheckIcon.animate().scaleX(1f).scaleY(1f).setDuration(BvTheme.Motion.RELEASE_MS).setInterpolator(SPRING_OUT).start()
+                if (coverSelectionRing.visibility != VISIBLE) {
+                    coverSelectionRing.visibility = VISIBLE
+                    coverSelectionRing.alpha = 0f
+                }
+                coverSelectionRing.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+            } else {
+                selectionCheckIcon.visibility = GONE
+                if (coverSelectionRing.visibility == VISIBLE) {
+                    coverSelectionRing.animate().alpha(0f).setDuration(BvTheme.Motion.PRESS_MS).withEndAction {
+                        if (!itemSelected || !editMode) coverSelectionRing.visibility = GONE
+                    }.start()
+                }
+            }
+        } else {
+            if (selectionBadge.visibility == VISIBLE) {
+                selectionBadge.animate().alpha(0f).scaleX(0.78f).scaleY(0.78f).setDuration(BvTheme.Motion.PRESS_MS).withEndAction {
+                    if (!editMode) selectionBadge.visibility = GONE
+                }.start()
+            }
+            selectionCheckIcon.visibility = GONE
+            if (coverSelectionRing.visibility == VISIBLE) {
+                coverSelectionRing.animate().alpha(0f).setDuration(BvTheme.Motion.PRESS_MS).withEndAction {
+                    if (!editMode || !itemSelected) coverSelectionRing.visibility = GONE
+                }.start()
+            }
         }
     }
 
@@ -1178,6 +1293,99 @@ class VideoCardView(context: Context) : ViewGroup(context) {
                 )
                 overlay.layout(0, 0, w, coverH)
             }
+        }
+    }
+
+    /**
+     * Ultra-fast software strip capture for [ProgressiveTopBlurLayout]:
+     * draws visible 16:9 cover/scrim bitmaps directly and skips offscreen or tiny sub-elements.
+     */
+    fun drawIntoBlurStrip(canvas: Canvas, visTop: Float, visBottom: Float) {
+        if (isSkeletonMode) {
+            fastSkeletonPaint.color = BvTheme.color(ColorRole.Skeleton, dark = BvTheme.isDark || darkGlassOverride)
+            drawSolidViewRectIfVisible(canvas, coverView, visTop, visBottom, fastSkeletonPaint)
+            drawSolidViewRectIfVisible(canvas, skeletonTitleOne, visTop, visBottom, fastSkeletonPaint)
+            drawSolidViewRectIfVisible(canvas, skeletonTitleTwo, visTop, visBottom, fastSkeletonPaint)
+            drawSolidViewRectIfVisible(canvas, skeletonMeta, visTop, visBottom, fastSkeletonPaint)
+            return
+        }
+
+        if (coverView.visibility == VISIBLE && coverView.width > 0 && coverView.height > 0 &&
+            coverView.bottom > visTop && coverView.top < visBottom
+        ) {
+            blurDstRect.set(coverView.left, coverView.top, coverView.right, coverView.bottom)
+            val bmp = (coverView.drawable as? BitmapDrawable)?.bitmap
+                ?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
+            if (bmp != null) {
+                computeCenterCropSrcRect(bmp.width, bmp.height, coverView.width, coverView.height, blurSrcRect)
+                canvas.drawBitmap(bmp, blurSrcRect, blurDstRect, fastCoverPaint)
+            } else {
+                fastSkeletonPaint.color = BvTheme.color(ColorRole.Skeleton, dark = BvTheme.isDark || darkGlassOverride)
+                canvas.drawRect(blurDstRect, fastSkeletonPaint)
+            }
+        }
+
+        if (scrimView.visibility == VISIBLE && scrimView.width > 0 && scrimView.height > 0 &&
+            scrimView.bottom > visTop && scrimView.top < visBottom
+        ) {
+            val scrimBmp = (scrimView.drawable as? BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+            if (scrimBmp != null) {
+                blurDstRect.set(scrimView.left, scrimView.top, scrimView.right, scrimView.bottom)
+                canvas.drawBitmap(scrimBmp, null, blurDstRect, fastCoverPaint)
+            }
+        }
+
+        drawChildIfVisible(canvas, hotBadgeBg, visTop, visBottom)
+        drawChildIfVisible(canvas, topLeftPill, visTop, visBottom)
+        drawChildIfVisible(canvas, durationLabel, visTop, visBottom)
+        drawChildIfVisible(canvas, playLabel, visTop, visBottom)
+        drawChildIfVisible(canvas, danmakuLabel, visTop, visBottom)
+        drawChildIfVisible(canvas, watchedLabel, visTop, visBottom)
+        drawChildIfVisible(canvas, titleView, visTop, visBottom)
+        drawChildIfVisible(canvas, badgeWrap, visTop, visBottom)
+        drawChildIfVisible(canvas, authorView, visTop, visBottom)
+        drawChildIfVisible(canvas, rightMetaView, visTop, visBottom)
+    }
+
+    private fun drawSolidViewRectIfVisible(
+        canvas: Canvas,
+        child: View,
+        visTop: Float,
+        visBottom: Float,
+        paint: Paint,
+    ) {
+        if (child.visibility == VISIBLE && child.width > 0 && child.height > 0 &&
+            child.bottom > visTop && child.top < visBottom
+        ) {
+            blurDstRect.set(child.left, child.top, child.right, child.bottom)
+            canvas.drawRect(blurDstRect, paint)
+        }
+    }
+
+    private fun drawChildIfVisible(canvas: Canvas, child: View, visTop: Float, visBottom: Float) {
+        if (child.visibility != VISIBLE || child.width <= 0 || child.height <= 0) return
+        if (child.bottom <= visTop || child.top >= visBottom) return
+        val save = canvas.save()
+        canvas.translate(child.left.toFloat(), child.top.toFloat())
+        child.draw(canvas)
+        canvas.restoreToCount(save)
+    }
+
+    private fun computeCenterCropSrcRect(
+        bmpW: Int,
+        bmpH: Int,
+        dstW: Int,
+        dstH: Int,
+        outRect: Rect,
+    ) {
+        if (bmpW * dstH > dstW * bmpH) {
+            val cropW = ((bmpH.toFloat() * dstW.toFloat()) / dstH.toFloat()).toInt().coerceIn(1, bmpW)
+            val left = (bmpW - cropW) / 2
+            outRect.set(left, 0, left + cropW, bmpH)
+        } else {
+            val cropH = ((bmpW.toFloat() * dstH.toFloat()) / dstW.toFloat()).toInt().coerceIn(1, bmpH)
+            val top = (bmpH - cropH) / 2
+            outRect.set(0, top, bmpW, top + cropH)
         }
     }
 }

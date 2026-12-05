@@ -13,7 +13,7 @@ import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -28,6 +28,8 @@ import com.dsh.bilinative.theme.BvThemeScheduler
 import com.dsh.bilinative.ui.common.BvComponents
 import com.dsh.bilinative.ui.common.BvDialog
 import com.dsh.bilinative.ui.common.BvInlineTimeWheelView
+import com.dsh.bilinative.ui.common.CollapsibleHeaderHelper
+import com.dsh.bilinative.ui.common.MaxWidthFrameLayout
 import com.dsh.bilinative.ui.common.PanelContentView
 import com.dsh.bilinative.ui.common.PopInterceptable
 import com.dsh.bilinative.ui.common.SubpageHeaderHolder
@@ -45,6 +47,7 @@ class ThemeSchedulePage(
     context: Context,
     private val onBack: () -> Unit,
     private val inlineCardMode: Boolean = false,
+    private val onContentHeightChanged: (() -> Unit)? = null,
 ) : FrameLayout(context),
     PanelContentView,
     PopInterceptable,
@@ -55,6 +58,9 @@ class ThemeSchedulePage(
     private companion object {
         const val MAX_WIDTH_DP = 820
         const val ROW_HEIGHT_DP = 52
+        const val PREF_NAME = "biliview_prefs"
+        const val KEY_LOC_PERM_ASKED = "BVLocPermAsked"
+        val SPRING_INTERPOLATOR = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     }
 
     private data class ModeRowHolder(
@@ -81,6 +87,7 @@ class ThemeSchedulePage(
     )
 
     private val headerHolder: SubpageHeaderHolder?
+    private val headerHelper: CollapsibleHeaderHelper?
     private val inlineHeaderRow = LinearLayout(context)
     private val inlineBackBtn = ImageView(context)
     private val inlineTitleView = TextView(context)
@@ -105,6 +112,8 @@ class ThemeSchedulePage(
     private lateinit var lightWheel: BvInlineTimeWheelView
     private var expandedPicker = 0 // 0=none, 1=dark, 2=light
     private var pickerAnimator: ValueAnimator? = null
+    private var sectionAnimator: ValueAnimator? = null
+    private var lastSyncedMode: Int = BvThemeScheduler.mode
 
     private val sunSection = LinearLayout(context)
     private val sunTopDivider = View(context)
@@ -123,6 +132,7 @@ class ThemeSchedulePage(
     init {
         if (inlineCardMode) {
             headerHolder = null
+            headerHelper = null
             contentCol.orientation = LinearLayout.VERTICAL
 
             inlineHeaderRow.apply {
@@ -156,18 +166,13 @@ class ThemeSchedulePage(
             buildCustomSection()
             buildSunSection()
 
-            footerLabel.setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S12), dp(BvTheme.Space.S16), dp(BvTheme.Space.S16))
+            footerLabel.setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S8), dp(BvTheme.Space.S16), dp(BvTheme.Space.S12))
             contentCol.addView(footerLabel, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ))
             addView(contentCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         } else {
-            val rootCol = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-            }
-
             val hdr = BvComponents.createSubpageHeader(
                 context = context,
                 title = "自动切换深浅",
@@ -176,14 +181,16 @@ class ThemeSchedulePage(
                 onBack = onBack,
             )
             headerHolder = hdr
-            rootCol.addView(hdr.root)
+            val helper = CollapsibleHeaderHelper(hdr.root, extraGapDp = 4)
+            headerHelper = helper
 
             scrollView.apply {
-                isVerticalScrollBarEnabled = true
+                isVerticalScrollBarEnabled = false
+                isFillViewport = true
                 clipToPadding = false
-                layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
             }
-            val scrollWrap = FrameLayout(context)
+            val scrollWrap = MaxWidthFrameLayout(context, MAX_WIDTH_DP)
             contentCol.apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = FrameLayout.LayoutParams(
@@ -205,8 +212,9 @@ class ThemeSchedulePage(
 
             scrollWrap.addView(contentCol)
             scrollView.addView(scrollWrap)
-            rootCol.addView(scrollView)
-            addView(rootCol)
+            addView(scrollView)
+            addView(hdr.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+            helper.attachScrollView(scrollView)
         }
 
         applyTheme()
@@ -224,6 +232,10 @@ class ThemeSchedulePage(
     }
 
     override fun onDetachedFromWindow() {
+        pickerAnimator?.cancel()
+        pickerAnimator = null
+        sectionAnimator?.cancel()
+        sectionAnimator = null
         BvTheme.removeListener(this)
         BvThemeScheduler.removeListener(this)
         BvBackgroundManager.removeListener(this)
@@ -232,7 +244,10 @@ class ThemeSchedulePage(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0) updateResponsiveWidth(w)
+        if (!inlineCardMode && w > 0 && w != oldw) {
+            headerHelper?.reset()
+            post { if (isAttachedToWindow) updateResponsiveWidth(w) }
+        }
     }
 
     override fun onPanelThemeChanged() {
@@ -295,7 +310,7 @@ class ThemeSchedulePage(
         ))
 
         val specs = listOf(
-            Triple(BvThemeScheduler.MODE_MANUAL, "关闭（手动切换）", R.drawable.ic_moon_20),
+            Triple(BvThemeScheduler.MODE_MANUAL, "关闭", R.drawable.ic_moon_20),
             Triple(BvThemeScheduler.MODE_CUSTOM, "自定义时间", R.drawable.ic_clock_20),
             Triple(BvThemeScheduler.MODE_SUN, "日落到日出", R.drawable.ic_sun_20),
         )
@@ -347,11 +362,12 @@ class ThemeSchedulePage(
             marginStart = dp(60)
         })
         wrapper.setOnClickListener {
+            val prevMode = BvThemeScheduler.mode
             BvThemeScheduler.mode = mode
             if (mode != BvThemeScheduler.MODE_CUSTOM && expandedPicker != 0) {
                 setExpandedPicker(0, animated = false)
             }
-            syncFromScheduler()
+            syncFromScheduler(animateModeTransition = (prevMode != mode))
         }
 
         return ModeRowHolder(mode, wrapper, badge, icon, titleView, check, divider)
@@ -585,15 +601,16 @@ class ThemeSchedulePage(
         applyDetailRowTheme(lightTimeRow, activeHighlight = target == 2)
 
         pickerAnimator?.cancel()
+        onContentHeightChanged?.invoke()
         val wheelPx = dp(BvInlineTimeWheelView.WHEEL_HEIGHT_DP)
         val darkTargetH = if (target == 1) wheelPx else 0
         val lightTargetH = if (target == 2) wheelPx else 0
         val darkStartH = if (darkPickerWrap.visibility == VISIBLE) darkPickerWrap.height else 0
         val lightStartH = if (lightPickerWrap.visibility == VISIBLE) lightPickerWrap.height else 0
 
-        if (!animated || BvTheme.reduceMotion) {
-            applyPickerHeight(darkPickerWrap, darkTargetH)
-            applyPickerHeight(lightPickerWrap, lightTargetH)
+        if (!animated || BvTheme.reduceMotion || !isAttachedToWindow) {
+            applyPickerHeight(darkPickerWrap, darkTargetH, wheelPx)
+            applyPickerHeight(lightPickerWrap, lightTargetH, wheelPx)
             darkPickerDivider.visibility = if (target == 1) VISIBLE else GONE
             return
         }
@@ -602,27 +619,33 @@ class ThemeSchedulePage(
         if (lightTargetH > 0) lightPickerWrap.visibility = VISIBLE
         darkPickerDivider.visibility = if (target == 1) VISIBLE else GONE
 
+        var cancelled = false
         pickerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 220L
-            interpolator = DecelerateInterpolator(2f)
+            duration = 240L
+            interpolator = SPRING_INTERPOLATOR
             addUpdateListener { anim ->
                 val f = anim.animatedFraction
-                applyPickerHeight(darkPickerWrap, (darkStartH + (darkTargetH - darkStartH) * f).toInt())
-                applyPickerHeight(lightPickerWrap, (lightStartH + (lightTargetH - lightStartH) * f).toInt())
+                applyPickerHeight(darkPickerWrap, (darkStartH + (darkTargetH - darkStartH) * f).toInt(), wheelPx)
+                applyPickerHeight(lightPickerWrap, (lightStartH + (lightTargetH - lightStartH) * f).toInt(), wheelPx)
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) { cancelled = true }
                 override fun onAnimationEnd(animation: android.animation.Animator) {
-                    applyPickerHeight(darkPickerWrap, darkTargetH)
-                    applyPickerHeight(lightPickerWrap, lightTargetH)
+                    if (pickerAnimator === animation) pickerAnimator = null
+                    if (!cancelled) {
+                        applyPickerHeight(darkPickerWrap, darkTargetH, wheelPx)
+                        applyPickerHeight(lightPickerWrap, lightTargetH, wheelPx)
+                    }
                 }
             })
             start()
         }
     }
 
-    private fun applyPickerHeight(wrap: FrameLayout, h: Int) {
+    private fun applyPickerHeight(wrap: FrameLayout, h: Int, maxH: Int) {
         val clamped = h.coerceAtLeast(0)
         wrap.visibility = if (clamped > 0) VISIBLE else GONE
+        wrap.alpha = if (maxH > 0) (clamped.toFloat() / maxH.toFloat()).coerceIn(0f, 1f) else 1f
         val lp = wrap.layoutParams as? LinearLayout.LayoutParams ?: return
         if (lp.height != clamped) {
             lp.height = clamped
@@ -633,27 +656,48 @@ class ThemeSchedulePage(
     private fun handleRefreshLocationTapped() {
         val hasPerm = BvThemeScheduler.hasLocationPermission()
         val servicesOn = BvThemeScheduler.isLocationServicesEnabled()
-        if (!hasPerm || !servicesOn) {
+        if (!hasPerm) {
             val activity = context as? Activity
-            if (!hasPerm && activity != null && BvThemeScheduler.isLocationPermissionDeclaredInManifest() &&
+            if (activity != null && BvThemeScheduler.isLocationPermissionDeclaredInManifest() &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
             ) {
-                activity.requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), 9102)
-                BvComponents.showToast(this, "请授予粗略位置权限或使用系统设置开启定位")
-                return
+                val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                val askedBefore = prefs.getBoolean(KEY_LOC_PERM_ASKED, false)
+                val canShowPrompt = !askedBefore ||
+                    activity.shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_COARSE_LOCATION)
+                if (canShowPrompt) {
+                    prefs.edit().putBoolean(KEY_LOC_PERM_ASKED, true).apply()
+                    activity.requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), 9102)
+                    return
+                }
             }
             BvDialog.confirm(
                 context = context,
                 title = "未获得定位权限",
-                message = "请在系统设置中允许本应用访问位置并开启定位服务，以便按当地日出与日落时间自动切换外观。未授权时将按当前时区估算。",
+                message = "请在系统设置中允许本应用访问粗略位置（支持“仅这一次”），以便按当地日出与日落时间自动切换外观。未授权时将按当前时区估算。",
                 confirmText = "前往设置",
-                cancelText = "好",
+                cancelText = "取消",
             ) {
                 try {
                     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.fromParts("package", context.packageName, null)
                     }
                     context.startActivity(intent)
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
+        if (!servicesOn) {
+            BvDialog.confirm(
+                context = context,
+                title = "定位服务未开启",
+                message = "请在系统设置中开启位置信息服务，以便获取大致经纬度。未开启时将继续按当前时区估算。",
+                confirmText = "去开启",
+                cancelText = "取消",
+            ) {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
                 } catch (_: Throwable) {
                 }
             }
@@ -669,8 +713,10 @@ class ThemeSchedulePage(
         footerLabel.text = BvThemeScheduler.nextTransitionSummary()
     }
 
-    private fun syncFromScheduler() {
+    private fun syncFromScheduler(animateModeTransition: Boolean = false) {
         val mode = BvThemeScheduler.mode
+        val modeChanged = lastSyncedMode != mode
+        lastSyncedMode = mode
 
         modeRows.forEach { holder ->
             val selected = holder.mode == mode
@@ -682,8 +728,12 @@ class ThemeSchedulePage(
         val lightMin = BvThemeScheduler.customLightStartMin
         darkTimeRow.value.text = BvThemeScheduler.formatMinutes(darkMin)
         lightTimeRow.value.text = BvThemeScheduler.formatMinutes(lightMin)
-        darkWheel.setTime(darkMin / 60, darkMin % 60)
-        lightWheel.setTime(lightMin / 60, lightMin % 60)
+        if (!darkWheel.isUserScrolling) {
+            darkWheel.setTime(darkMin / 60, darkMin % 60)
+        }
+        if (!lightWheel.isUserScrolling) {
+            lightWheel.setTime(lightMin / 60, lightMin % 60)
+        }
 
         val sun = BvThemeScheduler.computeTodaySunResult()
         when (sun.status) {
@@ -704,16 +754,110 @@ class ThemeSchedulePage(
         locationStatusRow.value.text = BvThemeScheduler.locationStatusSummary()
         refreshLocationRow.chevron?.visibility = VISIBLE
 
-        customSection.visibility = if (mode == BvThemeScheduler.MODE_CUSTOM) VISIBLE else GONE
         if (mode != BvThemeScheduler.MODE_CUSTOM && expandedPicker != 0) {
             setExpandedPicker(0, animated = false)
         }
-        sunSection.visibility = if (mode == BvThemeScheduler.MODE_SUN) VISIBLE else GONE
         if (mode == BvThemeScheduler.MODE_MANUAL) {
             footerLabel.visibility = GONE
+            modeCard.setPadding(0, 0, 0, if (inlineCardMode) dp(6) else 0)
         } else {
+            modeCard.setPadding(0, 0, 0, 0)
             footerLabel.visibility = VISIBLE
             footerLabel.text = BvThemeScheduler.nextTransitionSummary()
+        }
+
+        applyConditionalSectionVisibility(
+            showCustom = mode == BvThemeScheduler.MODE_CUSTOM,
+            showSun = mode == BvThemeScheduler.MODE_SUN,
+            animated = animateModeTransition && modeChanged && !BvTheme.reduceMotion && isAttachedToWindow,
+        )
+    }
+
+    private fun measureNaturalSectionHeight(section: LinearLayout): Int {
+        val w = contentCol.width.takeIf { it > 0 } ?: width.takeIf { it > 0 } ?: dp(380)
+        section.measure(
+            MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+        )
+        return section.measuredHeight.coerceAtLeast(0)
+    }
+
+    private fun setSectionHeightAndAlpha(section: LinearLayout, heightPx: Int, alpha: Float, finalWrapIfVisible: Boolean = false) {
+        val h = heightPx.coerceAtLeast(0)
+        val lp = section.layoutParams as? LinearLayout.LayoutParams ?: return
+        if (finalWrapIfVisible) {
+            section.visibility = if (h > 0) VISIBLE else GONE
+            section.alpha = if (h > 0) 1f else 0f
+            lp.height = if (h > 0) LinearLayout.LayoutParams.WRAP_CONTENT else 0
+            section.layoutParams = lp
+        } else {
+            section.visibility = if (h > 0) VISIBLE else GONE
+            section.alpha = alpha.coerceIn(0f, 1f)
+            if (lp.height != h) {
+                lp.height = h
+                section.layoutParams = lp
+            }
+        }
+    }
+
+    private fun applyConditionalSectionVisibility(showCustom: Boolean, showSun: Boolean, animated: Boolean) {
+        sectionAnimator?.cancel()
+        sectionAnimator = null
+
+        if (!animated) {
+            customSection.visibility = if (showCustom) VISIBLE else GONE
+            customSection.alpha = 1f
+            (customSection.layoutParams as? LinearLayout.LayoutParams)?.let {
+                it.height = LinearLayout.LayoutParams.WRAP_CONTENT
+                customSection.layoutParams = it
+            }
+            sunSection.visibility = if (showSun) VISIBLE else GONE
+            sunSection.alpha = 1f
+            (sunSection.layoutParams as? LinearLayout.LayoutParams)?.let {
+                it.height = LinearLayout.LayoutParams.WRAP_CONTENT
+                sunSection.layoutParams = it
+            }
+            return
+        }
+
+        onContentHeightChanged?.invoke()
+        val customStartH = if (customSection.visibility == VISIBLE) customSection.height else 0
+        val sunStartH = if (sunSection.visibility == VISIBLE) sunSection.height else 0
+        val customTargetH = if (showCustom) measureNaturalSectionHeight(customSection) else 0
+        val sunTargetH = if (showSun) measureNaturalSectionHeight(sunSection) else 0
+        if (customStartH == customTargetH && sunStartH == sunTargetH) {
+            setSectionHeightAndAlpha(customSection, customTargetH, 1f, finalWrapIfVisible = true)
+            setSectionHeightAndAlpha(sunSection, sunTargetH, 1f, finalWrapIfVisible = true)
+            return
+        }
+
+        if (customTargetH > 0) customSection.visibility = VISIBLE
+        if (sunTargetH > 0) sunSection.visibility = VISIBLE
+
+        var cancelled = false
+        sectionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 240L
+            interpolator = SPRING_INTERPOLATOR
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                val ch = (customStartH + (customTargetH - customStartH) * f).toInt()
+                val sh = (sunStartH + (sunTargetH - sunStartH) * f).toInt()
+                val ca = if (customTargetH > 0) f else (1f - f)
+                val sa = if (sunTargetH > 0) f else (1f - f)
+                setSectionHeightAndAlpha(customSection, ch, ca)
+                setSectionHeightAndAlpha(sunSection, sh, sa)
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) { cancelled = true }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (sectionAnimator === animation) sectionAnimator = null
+                    if (!cancelled) {
+                        setSectionHeightAndAlpha(customSection, customTargetH, 1f, finalWrapIfVisible = true)
+                        setSectionHeightAndAlpha(sunSection, sunTargetH, 1f, finalWrapIfVisible = true)
+                    }
+                }
+            })
+            start()
         }
     }
 
@@ -721,14 +865,8 @@ class ThemeSchedulePage(
         if (inlineCardMode || widthPx <= 0) return
         val side = if (widthPx < dp(420)) dp(BvTheme.Layout.EDGE_COMPACT) else dp(BvTheme.Layout.EDGE_WIDE)
         headerHolder?.root?.setPadding(side, topInsetPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
-        scrollView.setPadding(side, dp(BvTheme.Space.S4), side, bottomInsetPx + dp(BvTheme.Space.S24))
-        val targetW = minOf(dp(MAX_WIDTH_DP), (widthPx - side * 2).coerceAtLeast(dp(260)))
-        (contentCol.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.width != targetW) {
-                lp.width = targetW
-                contentCol.layoutParams = lp
-            }
-        }
+        val topPad = headerHelper?.desiredTopPaddingPx()?.takeIf { it > 0 } ?: (topInsetPx + dp(BvTheme.Space.S12))
+        scrollView.setPadding(side, topPad, side, bottomInsetPx + dp(BvTheme.Space.S24))
     }
 
     fun applyTheme() {

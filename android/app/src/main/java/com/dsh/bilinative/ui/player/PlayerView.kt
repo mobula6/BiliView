@@ -25,6 +25,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -199,7 +200,7 @@ class PlayerView(
     private val settingsDrawerContent = LinearLayout(context)
 
     private val loadingWrap = LinearLayout(context)
-    private val loadingSpinner = BvLoadingSpinnerView(context, ColorRole.PlayerMenuText)
+    private val loadingSpinner = BvLoadingSpinnerView(context, ColorRole.Accent)
     private val loadingLabel = TextView(context)
     private val errorWrap = LinearLayout(context)
     private val errorLabel = TextView(context)
@@ -235,6 +236,10 @@ class PlayerView(
     private var fsCommentsOpen = false
     private var controlsVisible = true
     private var pinchOverlayHidden = false
+    private var awaitingInitialVideo = false
+    private var hasRenderedFirstFrame = false
+    private var pendingLoadingShow = false
+    private var collapseProgress = 0f
     var controlsVisibilityListener: ((Boolean) -> Unit)? = null
     private var isScrubbing = false
     private var latestSnapshot: PlayerSnapshot? = null
@@ -267,14 +272,26 @@ class PlayerView(
     }
     private val hideResumeRunnable = Runnable { resumeCapsule.visibility = GONE }
     private val hideSideBarRunnable = Runnable { sideBarContainer.visibility = GONE }
+    private val showLoadingRunnable = Runnable {
+        pendingLoadingShow = false
+        if (shouldShowLoadingNow()) {
+            loadingWrap.visibility = VISIBLE
+        }
+    }
     private val clockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 
-    private val tickRunnable = object : Runnable {
+    private val tickRunnable: Runnable = object : Runnable {
         override fun run() {
             updateProgressUi()
             controller.maybeReportPeriodicHeartbeat()
-            if (controller.exoPlayer.isPlaying) {
-                val intervalMs = if (controlsVisible) 500L else 1000L
+            val exo = controller.exoPlayer
+            val intervalMs = when {
+                exo.isPlaying -> if (controlsVisible) 500L else 1000L
+                exo.playbackState == Player.STATE_BUFFERING -> 400L
+                exo.playbackState == Player.STATE_READY && controlsVisible && exo.duration > 0L && exo.bufferedPosition < exo.duration -> 1000L
+                else -> 0L
+            }
+            if (intervalMs > 0L) {
                 mainHandler.postDelayed(this, intervalMs)
             }
         }
@@ -434,6 +451,7 @@ class PlayerView(
                 totalTimeView.text = BiliModels.formatDuration(dur / 1000L)
             } else {
                 controller.seekTo(targetMs)
+                syncLoadingOverlay(250L)
                 scheduleAutoHide()
             }
         }
@@ -537,15 +555,20 @@ class PlayerView(
 
         addView(controlsLayer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        // Loading overlay kept hidden (silent playback preparation per user preference)
+        // Centered Bilibili-style buffering indicator ("加载中...")
         loadingWrap.apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = false
+            isFocusable = false
             setPadding(BvTheme.dp(14), BvTheme.dp(8), BvTheme.dp(14), BvTheme.dp(8))
-            background = BvComponents.roundedBg(ColorRole.PlayerMenuScrim, BvTheme.Radius.PANEL)
-            addView(loadingSpinner, LayoutParams(BvTheme.dp(20), BvTheme.dp(20)).apply { marginEnd = BvTheme.dp(8) })
-            loadingLabel.text = ""
-            BvTheme.applyText(loadingLabel, TextRole.PlayerControl, ColorRole.PlayerMenuText)
+            background = BvComponents.roundedBg(ColorRole.PlayerMenuScrim, 18f)
+            addView(loadingSpinner, LayoutParams(BvTheme.dp(18), BvTheme.dp(18)).apply { marginEnd = BvTheme.dp(7) })
+            loadingLabel.text = "加载中..."
+            loadingLabel.maxLines = 1
+            loadingLabel.includeFontPadding = false
+            BvTheme.applyText(loadingLabel, TextRole.PlayerControlCompact, ColorRole.OnMedia)
+            loadingLabel.typeface = BvTheme.semiboldTypeface()
             addView(loadingLabel)
             visibility = GONE
         }
@@ -684,7 +707,7 @@ class PlayerView(
             statsHudClose.apply {
                 setPadding(BvTheme.dp(10), BvTheme.dp(10), BvTheme.dp(10), BvTheme.dp(10))
                 BvComponents.applyPressFeedback(this)
-                setOnClickListener { statsHudCard.visibility = GONE }
+                setOnClickListener { hideStatsHud() }
             }
             hdr.addView(statsHudClose, LinearLayout.LayoutParams(BvTheme.dp(36), BvTheme.dp(36)))
             addView(hdr, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -710,7 +733,7 @@ class PlayerView(
             setOnClickListener { dismissSettingsDrawer() }
             settingsDrawerCard.apply {
                 background = BvComponents.roundedBg(ColorRole.PlayerPopupDarkScrim, BvTheme.Radius.SURFACE, ColorRole.PlayerMenuBorder)
-                isVerticalScrollBarEnabled = true
+                isVerticalScrollBarEnabled = false
                 settingsDrawerContent.orientation = LinearLayout.VERTICAL
                 settingsDrawerContent.setPadding(BvTheme.dp(12), BvTheme.dp(10), BvTheme.dp(12), BvTheme.dp(12))
                 addView(settingsDrawerContent)
@@ -732,10 +755,13 @@ class PlayerView(
 
     fun bindMetadata(title: String, coverUrl: String) {
         titleView.text = title
+        awaitingInitialVideo = true
+        hasRenderedFirstFrame = false
         posterView.visibility = VISIBLE
         if (coverUrl.isNotBlank()) {
             BvImageLoader.loadCover(posterView, coverUrl)
         }
+        syncLoadingOverlay(220L)
     }
 
     fun loadVideoshot(aid: Long, cid: Long, bvid: String) {
@@ -760,7 +786,10 @@ class PlayerView(
         if (!force && now - lastStatsRefreshMs < 950L) return
         lastStatsRefreshMs = now
         statsHudTitle.text = controller.currentStatsTitle()
-        statsHudText.text = controller.currentStatsText()
+        statsHudText.text = controller.currentStatsText(
+            renderFps = danmakuView.currentMeasuredFps(),
+            displayHz = danmakuView.displayRefreshRateHz(),
+        )
     }
 
     fun resetFineVolumeGain() {
@@ -796,6 +825,7 @@ class PlayerView(
 
     fun setCollapseOverlayProgress(progress: Float) {
         val p = progress.coerceIn(0f, 1f)
+        collapseProgress = p
         if (p <= 0.05f) {
             if (!pinchOverlayHidden) {
                 if (controlsVisible) {
@@ -805,6 +835,7 @@ class PlayerView(
                 updateMiniProgressVisibility()
             }
             danmakuView.alpha = 1f
+            syncLoadingOverlay(0L)
             return
         }
         val fadeAlpha = (1f - ((p - 0.05f) / 0.28f)).coerceIn(0f, 1f)
@@ -814,6 +845,7 @@ class PlayerView(
         }
         miniProgressView.visibility = GONE
         danmakuView.alpha = fadeAlpha
+        syncLoadingOverlay(0L)
     }
 
     fun setFullscreenCommentsOpen(open: Boolean) {
@@ -953,6 +985,37 @@ class PlayerView(
             }
             danmakuView.setPlaying(controller.exoPlayer.isPlaying)
         }
+        syncLoadingOverlay(if (hidden) 0L else 250L)
+    }
+
+    private fun shouldShowLoadingNow(): Boolean {
+        if (errorWrap.visibility == VISIBLE || pinchOverlayHidden || collapseProgress > 0.15f || gestureState == GestureState.PANNING_H) {
+            return false
+        }
+        val exo = controller.exoPlayer
+        return awaitingInitialVideo ||
+            controller.isInitialLoading() ||
+            (exo.playbackState == Player.STATE_BUFFERING && (exo.playWhenReady || !hasRenderedFirstFrame)) ||
+            latestSnapshot?.phase == BiliCore.PHASE_LOADING ||
+            latestSnapshot?.phase == BiliCore.PHASE_BUFFERING
+    }
+
+    private fun syncLoadingOverlay(delayMs: Long = 250L) {
+        if (shouldShowLoadingNow()) {
+            if (loadingWrap.visibility == VISIBLE) return
+            if (delayMs <= 0L) {
+                mainHandler.removeCallbacks(showLoadingRunnable)
+                pendingLoadingShow = false
+                loadingWrap.visibility = VISIBLE
+            } else if (!pendingLoadingShow) {
+                pendingLoadingShow = true
+                mainHandler.postDelayed(showLoadingRunnable, delayMs)
+            }
+        } else {
+            mainHandler.removeCallbacks(showLoadingRunnable)
+            pendingLoadingShow = false
+            loadingWrap.visibility = GONE
+        }
     }
 
     fun startTicking() {
@@ -964,19 +1027,36 @@ class PlayerView(
     fun stopTicking() {
         mainHandler.removeCallbacks(tickRunnable)
         mainHandler.removeCallbacks(autoHideRunnable)
+        mainHandler.removeCallbacks(showLoadingRunnable)
+        pendingLoadingShow = false
         danmakuView.setPlaying(false)
     }
 
     private fun setupControllerCallbacks() {
         controller.attachSurfaceView(surfaceView)
         controller.exoPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        syncLoadingOverlay(if (!hasRenderedFirstFrame) 180L else 250L)
+                        mainHandler.removeCallbacks(tickRunnable)
+                        mainHandler.post(tickRunnable)
+                    }
+                    else -> {
+                        syncLoadingOverlay(0L)
+                        updateProgressUi()
+                    }
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 updatePlayPauseIcons()
                 danmakuView.setPlaying(isPlaying)
+                syncLoadingOverlay(if (isPlaying) 0L else 250L)
                 mainHandler.removeCallbacks(tickRunnable)
-                if (isPlaying) {
+                if (isPlaying || controller.exoPlayer.playbackState == Player.STATE_BUFFERING) {
                     mainHandler.post(tickRunnable)
-                    scheduleAutoHide()
+                    if (isPlaying) scheduleAutoHide()
                 } else {
                     updateProgressUi()
                 }
@@ -987,14 +1067,14 @@ class PlayerView(
                 latestSnapshot = snapshot
                 when (snapshot.phase) {
                     BiliCore.PHASE_LOADING -> {
-                        loadingWrap.visibility = GONE
                         errorWrap.visibility = GONE
+                        syncLoadingOverlay(180L)
                     }
                     BiliCore.PHASE_BUFFERING -> {
-                        loadingWrap.visibility = GONE
+                        syncLoadingOverlay(250L)
                     }
                     else -> {
-                        loadingWrap.visibility = GONE
+                        syncLoadingOverlay(0L)
                     }
                 }
                 if (snapshot.qualityLabel.isNotBlank()) {
@@ -1013,16 +1093,19 @@ class PlayerView(
             }
 
             override fun onRenderedFirstFrame() {
+                awaitingInitialVideo = false
+                hasRenderedFirstFrame = true
                 posterView.visibility = GONE
-                loadingWrap.visibility = GONE
                 errorWrap.visibility = GONE
+                syncLoadingOverlay(0L)
                 updatePlayPauseIcons()
                 danmakuView.setPlaying(controller.exoPlayer.isPlaying)
                 scheduleAutoHide()
             }
 
             override fun onPlaybackError(message: String) {
-                loadingWrap.visibility = GONE
+                awaitingInitialVideo = false
+                syncLoadingOverlay(0L)
                 errorWrap.visibility = VISIBLE
                 errorLabel.text = message
                 danmakuView.setPlaying(false)
@@ -1030,6 +1113,10 @@ class PlayerView(
 
             override fun onDanmakuReset(cid: Long, aid: Long) {
                 danmakuView.resetSession(cid, aid)
+            }
+
+            override fun onDanmakuSeek(targetMs: Long) {
+                danmakuView.onSeekTo(targetMs)
             }
 
             override fun onResumeAvailable(resumeSec: Long) {
@@ -1077,10 +1164,10 @@ class PlayerView(
         val exo = controller.exoPlayer
         val posMs = exo.currentPosition.coerceAtLeast(0L)
         val durMs = exo.duration.coerceAtLeast(0L)
-        miniProgressView.updateProgress(posMs, durMs)
+        val bufMs = exo.bufferedPosition.coerceAtLeast(posMs)
+        miniProgressView.updateProgress(posMs, bufMs, durMs)
         updateMiniProgressVisibility()
         if (controlsVisible) {
-            val bufMs = exo.bufferedPosition.coerceAtLeast(posMs)
             if (!isScrubbing) {
                 scrubber.updateProgress(posMs, bufMs, durMs)
                 curTimeView.text = BiliModels.formatDuration(posMs / 1000L)
@@ -1139,17 +1226,45 @@ class PlayerView(
 
     fun setControlsVisible(visible: Boolean) {
         controlsVisible = visible
-        controlsLayer.animate().cancel()
+        controlsLayer.animate().setListener(null).cancel()
         val showControls = visible && !pinchOverlayHidden
-        controlsLayer.visibility = if (showControls) VISIBLE else INVISIBLE
-        controlsLayer.alpha = if (showControls) 1f else 0f
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            controlsLayer.visibility = if (showControls) VISIBLE else INVISIBLE
+            controlsLayer.alpha = if (showControls) 1f else 0f
+        } else if (showControls) {
+            if (controlsLayer.visibility != VISIBLE) {
+                controlsLayer.alpha = 0f
+                controlsLayer.visibility = VISIBLE
+            }
+            controlsLayer.animate()
+                .alpha(1f)
+                .setDuration(BvTheme.Motion.RELEASE_MS)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            if (controlsLayer.visibility == VISIBLE) {
+                controlsLayer.animate()
+                    .alpha(0f)
+                    .setDuration(BvTheme.Motion.RELEASE_MS)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        if (!controlsVisible || pinchOverlayHidden) {
+                            controlsLayer.visibility = INVISIBLE
+                        }
+                    }
+                    .start()
+            } else {
+                controlsLayer.alpha = 0f
+            }
+        }
         updateFullscreenButtonsUi()
         updateMiniProgressVisibility()
         updatePlayPauseIcons()
         controlsVisibilityListener?.invoke(visible)
         if (visible) {
             updateProgressUi()
-            if (controller.exoPlayer.isPlaying) {
+            val exo = controller.exoPlayer
+            if (exo.isPlaying || exo.playbackState == Player.STATE_BUFFERING || (exo.playbackState == Player.STATE_READY && exo.duration > 0L && exo.bufferedPosition < exo.duration)) {
                 mainHandler.removeCallbacks(tickRunnable)
                 mainHandler.post(tickRunnable)
             }
@@ -1274,6 +1389,7 @@ class PlayerView(
                         seekScrimView.visibility = GONE
                         seekPreviewWrap.visibility = GONE
                         controller.seekTo(panTargetPosMs)
+                        syncLoadingOverlay(250L)
                         scheduleAutoHide()
                     }
                     GestureState.PANNING_L, GestureState.PANNING_R -> {
@@ -1359,6 +1475,9 @@ class PlayerView(
         if (list.isEmpty()) return
         val items = list.map { qn ->
             val label = when (qn) {
+                127 -> "8K"
+                126 -> "杜比视界"
+                125 -> "HDR"
                 120 -> "4K"
                 116 -> "1080P60"
                 112 -> "1080P+"
@@ -1424,16 +1543,110 @@ class PlayerView(
         showCenteredMenu(items, anchorView = subtitleBtn)
     }
 
+    private fun showStatsHud() {
+        statsHudCard.animate().setListener(null).cancel()
+        statsHudCard.translationX = 0f
+        statsHudCard.translationY = 0f
+        statsHudCard.visibility = VISIBLE
+        statsHudCard.bringToFront()
+        refreshStatsHud(force = true)
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            statsHudCard.alpha = 1f
+            statsHudCard.scaleX = 1f
+            statsHudCard.scaleY = 1f
+            return
+        }
+        statsHudCard.alpha = 0f
+        statsHudCard.scaleX = 0.94f
+        statsHudCard.scaleY = 0.94f
+        statsHudCard.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+    }
+
+    private fun hideStatsHud() {
+        statsHudCard.animate().setListener(null).cancel()
+        if (statsHudCard.visibility != VISIBLE) return
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            statsHudCard.visibility = GONE
+            statsHudCard.alpha = 1f
+            statsHudCard.scaleX = 1f
+            statsHudCard.scaleY = 1f
+            return
+        }
+        statsHudCard.animate()
+            .alpha(0f)
+            .scaleX(0.94f)
+            .scaleY(0.94f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                statsHudCard.visibility = GONE
+                statsHudCard.alpha = 1f
+                statsHudCard.scaleX = 1f
+                statsHudCard.scaleY = 1f
+            }
+            .start()
+    }
+
     private fun showMoreMenu() {
         cancelAutoHide()
         applyRightInsetLayout()
         rebuildSettingsDrawer()
         settingsDrawerCard.scrollTo(0, 0)
+        settingsDrawerBackdrop.animate().setListener(null).cancel()
+        settingsDrawerCard.animate().setListener(null).cancel()
         settingsDrawerBackdrop.visibility = VISIBLE
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            settingsDrawerBackdrop.alpha = 1f
+            settingsDrawerCard.translationX = 0f
+            return
+        }
+        settingsDrawerBackdrop.alpha = 0f
+        settingsDrawerCard.translationX = BvTheme.dpF(320f)
+        settingsDrawerBackdrop.animate()
+            .alpha(1f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .start()
+        settingsDrawerCard.animate()
+            .translationX(0f)
+            .setDuration(BvTheme.Motion.PANEL_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun dismissSettingsDrawer() {
-        settingsDrawerBackdrop.visibility = GONE
+        settingsDrawerBackdrop.animate().setListener(null).cancel()
+        settingsDrawerCard.animate().setListener(null).cancel()
+        if (settingsDrawerBackdrop.visibility != VISIBLE) {
+            scheduleAutoHide()
+            return
+        }
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            settingsDrawerBackdrop.visibility = GONE
+            settingsDrawerBackdrop.alpha = 1f
+            settingsDrawerCard.translationX = 0f
+            scheduleAutoHide()
+            return
+        }
+        settingsDrawerBackdrop.animate()
+            .alpha(0f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .start()
+        settingsDrawerCard.animate()
+            .translationX(BvTheme.dpF(320f))
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                settingsDrawerBackdrop.visibility = GONE
+                settingsDrawerBackdrop.alpha = 1f
+                settingsDrawerCard.translationX = 0f
+            }
+            .start()
         scheduleAutoHide()
     }
 
@@ -1451,39 +1664,109 @@ class PlayerView(
             options: List<Pair<String, T>>,
             current: T,
             onPick: (T) -> Unit,
-        ): LinearLayout {
-            val track = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(BvTheme.dp(2), BvTheme.dp(2), BvTheme.dp(2), BvTheme.dp(2))
+        ): FrameLayout {
+            val host = FrameLayout(context).apply {
+                val pad = BvTheme.dp(2)
+                setPadding(pad, pad, pad, pad)
                 background = BvComponents.roundedBg(ColorRole.PlayerMenuScrim, 7f, ColorRole.PlayerMenuBorder)
             }
+            val selectionPill = View(context).apply {
+                isClickable = false
+                isFocusable = false
+                background = BvComponents.roundedBg(ColorRole.Accent, 5f)
+            }
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val segments = ArrayList<TextView>(options.size)
+            var activeIdx = options.indexOfFirst { it.second == current }.coerceAtLeast(0)
+            var pillAnim: ValueAnimator? = null
+            var curPillX = 0f
+            var curPillW = 0f
+            var placed = false
+
+            fun styleSegments() {
+                segments.forEachIndexed { idx, seg ->
+                    val selected = idx == activeIdx
+                    seg.setBackgroundColor(Color.TRANSPARENT)
+                    BvTheme.applyText(
+                        seg,
+                        TextRole.Micro,
+                        if (selected) ColorRole.OnAccent else ColorRole.PlayerMenuText,
+                    )
+                    seg.typeface = if (selected) BvTheme.semiboldTypeface() else android.graphics.Typeface.DEFAULT
+                }
+            }
+
+            fun applyPill(x: Float, wPx: Float, hPx: Int) {
+                curPillX = x
+                curPillW = wPx
+                val wi = wPx.toInt().coerceAtLeast(1)
+                val lp = (selectionPill.layoutParams as? FrameLayout.LayoutParams)
+                    ?: FrameLayout.LayoutParams(wi, hPx, Gravity.TOP or Gravity.START)
+                if (lp.width != wi || lp.height != hPx) {
+                    lp.width = wi
+                    lp.height = hPx
+                    selectionPill.layoutParams = lp
+                }
+                selectionPill.translationX = x
+            }
+
+            fun movePill(animated: Boolean) {
+                val target = segments.getOrNull(activeIdx) ?: return
+                if (target.width <= 0 || target.height <= 0) return
+                val tx = target.left.toFloat()
+                val tw = target.width.toFloat().coerceAtLeast(1f)
+                val th = target.height.coerceAtLeast(1)
+                if (!animated || !placed || BvTheme.reduceMotion || !host.isAttachedToWindow) {
+                    pillAnim?.cancel()
+                    applyPill(tx, tw, th)
+                    placed = true
+                    return
+                }
+                val sx = curPillX
+                val sw = curPillW
+                pillAnim?.cancel()
+                pillAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 240L
+                    interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+                    addUpdateListener { a ->
+                        val f = a.animatedFraction
+                        applyPill(sx + (tx - sx) * f, sw + (tw - sw) * f, th)
+                    }
+                    start()
+                }
+            }
+
             options.forEachIndexed { idx, (label, value) ->
-                val selected = current == value
                 val seg = TextView(context).apply {
                     text = label
                     gravity = Gravity.CENTER
                     maxLines = 1
-                    BvTheme.applyText(
-                        this,
-                        TextRole.Micro,
-                        if (selected) ColorRole.OnAccent else ColorRole.PlayerMenuText,
-                    )
-                    if (selected) {
-                        setTypeface(typeface, android.graphics.Typeface.BOLD)
-                        background = BvComponents.roundedBg(ColorRole.Accent, 5f)
-                    }
+                    setBackgroundColor(Color.TRANSPARENT)
                     setOnClickListener {
-                        if (current != value) {
+                        if (activeIdx != idx) {
+                            activeIdx = idx
+                            styleSegments()
+                            movePill(animated = true)
                             onPick(value)
-                            rebuildSettingsDrawer()
                         }
                     }
                 }
-                track.addView(seg, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                segments.add(seg)
+                row.addView(seg, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
                     if (idx < options.size - 1) marginEnd = BvTheme.dp(2)
                 })
             }
-            return track
+
+            host.addView(selectionPill, FrameLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, Gravity.TOP or Gravity.START))
+            host.addView(row, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            row.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (pillAnim == null) movePill(animated = false)
+            }
+            styleSegments()
+            host.post { movePill(animated = false) }
+            return host
         }
 
         fun createDanmakuRow(label: String, control: View): LinearLayout {
@@ -1607,16 +1890,7 @@ class PlayerView(
             setOnClickListener {
                 val showNext = statsHudCard.visibility != VISIBLE
                 dismissSettingsDrawer()
-                if (showNext) {
-                    statsHudCard.translationX = 0f
-                    statsHudCard.translationY = 0f
-                    statsHudCard.alpha = 1f
-                    statsHudCard.visibility = VISIBLE
-                    statsHudCard.bringToFront()
-                    refreshStatsHud(force = true)
-                } else {
-                    statsHudCard.visibility = GONE
-                }
+                if (showNext) showStatsHud() else hideStatsHud()
             }
         }
         val statsRowTitle = TextView(context).apply {
@@ -1643,17 +1917,6 @@ class PlayerView(
         val audioCard = createMoreCard().apply {
             setPadding(BvTheme.dp(10), BvTheme.dp(10), BvTheme.dp(10), BvTheme.dp(10))
         }
-        val loudnessStrip = createSegmentedStrip(
-            listOf(
-                "标准" to BvPlaybackSettings.LOUDNESS_STANDARD,
-                "高动态" to BvPlaybackSettings.LOUDNESS_HIGH,
-                "关闭" to BvPlaybackSettings.LOUDNESS_OFF,
-            ),
-            BvPlaybackSettings.loudnessMode,
-        ) { mode ->
-            controller.setLoudnessMode(mode)
-        }
-        audioCard.addView(loudnessStrip, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(28)))
         val audioDesc = TextView(context).apply {
             text = when {
                 !controller.hasAudioTrack() -> "当前视频无音轨，以静音视频模式播放。"
@@ -1664,6 +1927,23 @@ class PlayerView(
             maxLines = 2
             BvTheme.applyText(this, TextRole.Micro, ColorRole.PlayerMenuMutedText)
         }
+        val loudnessStrip = createSegmentedStrip(
+            listOf(
+                "标准" to BvPlaybackSettings.LOUDNESS_STANDARD,
+                "高动态" to BvPlaybackSettings.LOUDNESS_HIGH,
+                "关闭" to BvPlaybackSettings.LOUDNESS_OFF,
+            ),
+            BvPlaybackSettings.loudnessMode,
+        ) { mode ->
+            controller.setLoudnessMode(mode)
+            audioDesc.text = when {
+                !controller.hasAudioTrack() -> "当前视频无音轨，以静音视频模式播放。"
+                mode == BvPlaybackSettings.LOUDNESS_OFF -> "已关闭音量均衡，保留视频原始输出电平。"
+                mode == BvPlaybackSettings.LOUDNESS_STANDARD -> "标准模式 · 统一响度，自动压缩过高音量 (+3.5 dB 增益)"
+                else -> "高动态模式 · 统一基准同时保留大动态范围 (+7.0 dB 增益)"
+            }
+        }
+        audioCard.addView(loudnessStrip, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(28)))
         audioCard.addView(audioDesc, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = BvTheme.dp(8)
         })
@@ -1868,11 +2148,61 @@ class PlayerView(
             }
             popupMenuList.addView(row, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
+        popupBackdrop.animate().setListener(null).cancel()
+        popupMenuCard.animate().setListener(null).cancel()
         popupBackdrop.visibility = VISIBLE
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            popupBackdrop.alpha = 1f
+            popupMenuCard.alpha = 1f
+            popupMenuCard.scaleX = 1f
+            popupMenuCard.scaleY = 1f
+            return
+        }
+        popupBackdrop.alpha = 0f
+        popupMenuCard.alpha = 0f
+        popupMenuCard.scaleX = 0.92f
+        popupMenuCard.scaleY = 0.92f
+        popupBackdrop.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        popupMenuCard.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun dismissPopupMenu() {
-        popupBackdrop.visibility = GONE
+        popupBackdrop.animate().setListener(null).cancel()
+        popupMenuCard.animate().setListener(null).cancel()
+        if (popupBackdrop.visibility != VISIBLE) {
+            scheduleAutoHide()
+            return
+        }
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            popupBackdrop.visibility = GONE
+            popupBackdrop.alpha = 1f
+            popupMenuCard.alpha = 1f
+            popupMenuCard.scaleX = 1f
+            popupMenuCard.scaleY = 1f
+            scheduleAutoHide()
+            return
+        }
+        popupBackdrop.animate().alpha(0f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        popupMenuCard.animate()
+            .alpha(0f)
+            .scaleX(0.92f)
+            .scaleY(0.92f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                popupBackdrop.visibility = GONE
+                popupBackdrop.alpha = 1f
+                popupMenuCard.alpha = 1f
+                popupMenuCard.scaleX = 1f
+                popupMenuCard.scaleY = 1f
+            }
+            .start()
         scheduleAutoHide()
     }
 
@@ -1963,25 +2293,33 @@ private class BvSpeedHudView(context: Context) : View(context) {
         textSize = BvTheme.spF(12f)
     }
     private val path = Path()
-    private var phase = 0f
-    private var animator: ValueAnimator? = null
-
-    fun startAnimating() {
-        animator?.cancel()
-        animator = ValueAnimator.ofFloat(0f, 3f).apply {
-            duration = 900L
-            repeatCount = ValueAnimator.INFINITE
-            addUpdateListener {
-                phase = it.animatedValue as Float
-                invalidate()
-            }
-            start()
+    private var stepBucket = 0
+    private var running = false
+    private val frameTick = object : Runnable {
+        override fun run() {
+            if (!running || !isAttachedToWindow) return
+            stepBucket = (stepBucket + 1) % 10
+            invalidate()
+            postDelayed(this, 85L)
         }
     }
 
+    fun startAnimating() {
+        removeCallbacks(frameTick)
+        running = true
+        stepBucket = 0
+        invalidate()
+        postDelayed(frameTick, 85L)
+    }
+
     fun stopAnimating() {
-        animator?.cancel()
-        animator = null
+        running = false
+        removeCallbacks(frameTick)
+    }
+
+    override fun onDetachedFromWindow() {
+        stopAnimating()
+        super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -1994,6 +2332,7 @@ private class BvSpeedHudView(context: Context) : View(context) {
         val chevW = BvTheme.dpF(5f)
         val chevH = BvTheme.dpF(7f)
         val step = BvTheme.dpF(7f)
+        val phase = stepBucket * 0.3f
         for (i in 0 until 3) {
             val activeDist = kotlin.math.abs((phase % 3f) - i)
             val alpha = (255 * (1f - (activeDist / 1.8f).coerceIn(0f, 0.7f))).toInt()
@@ -2025,11 +2364,11 @@ class BvScrubberView(context: Context) : View(context) {
     private var onSeek: ((Boolean, Long) -> Unit)? = null
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = ColorUtils.setAlphaComponent(BvTheme.PURE_WHITE, 56)
+        color = ColorUtils.setAlphaComponent(BvTheme.PURE_WHITE, 64)
         strokeCap = Paint.Cap.ROUND
     }
     private val bufferPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = ColorUtils.setAlphaComponent(BvTheme.PURE_WHITE, 133)
+        color = ColorUtils.setAlphaComponent(BvTheme.PURE_WHITE, 168)
         strokeCap = Paint.Cap.ROUND
     }
     private val playedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2056,7 +2395,7 @@ class BvScrubberView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val hPad = BvTheme.dpF(8f)
         val cy = height / 2f
-        val barH = BvTheme.dpF(3f)
+        val barH = BvTheme.dpF(if (dragging) 4f else 3f)
         val left = hPad
         val right = (width - hPad).coerceAtLeast(left + 1f)
         val span = right - left
@@ -2179,17 +2518,22 @@ private class AspectRatioVideoContainer(context: Context) : FrameLayout(context)
 
 private class BvMiniProgressView(context: Context) : View(context) {
     private var positionMs = 0L
+    private var bufferedMs = 0L
     private var durationMs = 0L
     private val trackPaint = Paint().apply {
         color = ColorUtils.setAlphaComponent(BvTheme.PURE_WHITE, 51)
+    }
+    private val bufferPaint = Paint().apply {
+        color = ColorUtils.setAlphaComponent(BvTheme.PURE_WHITE, 148)
     }
     private val playedPaint = Paint().apply {
         color = BvTheme.color(ColorRole.Accent)
     }
 
-    fun updateProgress(posMs: Long, durMs: Long) {
-        if (positionMs == posMs && durationMs == durMs) return
+    fun updateProgress(posMs: Long, bufMs: Long, durMs: Long) {
+        if (positionMs == posMs && bufferedMs == bufMs && durationMs == durMs) return
         positionMs = posMs
+        bufferedMs = bufMs
         durationMs = durMs
         invalidate()
     }
@@ -2199,6 +2543,8 @@ private class BvMiniProgressView(context: Context) : View(context) {
         val h = height.toFloat()
         canvas.drawRect(0f, 0f, w, h, trackPaint)
         if (durationMs > 0L) {
+            val bufFrac = (bufferedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            canvas.drawRect(0f, 0f, w * bufFrac, h, bufferPaint)
             val frac = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             canvas.drawRect(0f, 0f, w * frac, h, playedPaint)
         }

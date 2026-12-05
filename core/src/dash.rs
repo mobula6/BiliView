@@ -270,12 +270,24 @@ fn is_aac(track: &Track) -> bool {
 }
 
 fn codec_preference_rank(track: &Track, caps: CodecCaps) -> i32 {
-    if is_avc(track) {
-        1
-    } else if caps.allow_hevc && is_hevc(track) {
-        2
+    if track.id < 120 {
+        // Up to 1080P60: prefer hardware AVC over HEVC/AV1 so legacy OMX HEVC
+        // decoders don't stall on 2x playback B-frame/DPB reordering.
+        if is_avc(track) {
+            3
+        } else if caps.allow_hevc && is_hevc(track) {
+            2
+        } else if caps.allow_av1 && is_av1(track) {
+            1
+        } else {
+            0
+        }
     } else if caps.allow_av1 && is_av1(track) {
         3
+    } else if caps.allow_hevc && is_hevc(track) {
+        2
+    } else if is_avc(track) {
+        1
     } else {
         0
     }
@@ -302,7 +314,13 @@ fn is_track_supported(track: &Track, caps: CodecCaps) -> bool {
         }
     }
     if caps == CodecCaps::default() {
-        return track.id < 120 || is_decodable_4k(track);
+        return track.id < 120 || (track.id == 120 && is_decodable_4k(track));
+    }
+    if track.id == 126 {
+        return false;
+    }
+    if track.id == 125 && !caps.allow_hevc {
+        return false;
     }
     true
 }
@@ -978,5 +996,70 @@ mod tests {
         assert_eq!(modern_sel.quality, 120);
         assert_eq!(modern_sel.video.codecid, 12);
         assert_eq!(modern_sel.accept_quality, vec![120, 116, 80]);
+    }
+
+    #[test]
+    fn prefers_avc_for_1080p_and_hevc_for_4k_when_hevc_enabled() {
+        let body = r#"{
+          "quality":80,
+          "accept_quality":[120,80],
+          "timelength":100000,
+          "dash":{
+            "duration":100,
+            "video":[
+              {"id":120,"codecid":12,"codecs":"hvc1.1.6.L150.90","width":3840,"height":2160,"frameRate":"60.000","bandwidth":12000000,
+               "base_url":"https://upos.example/hevc4k.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":120,"codecid":7,"codecs":"avc1.640033","width":3840,"height":2160,"frameRate":"30.000","bandwidth":15000000,
+               "base_url":"https://upos.example/avc4k.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":80,"codecid":12,"codecs":"hvc1.1.6.L120.90","width":1920,"height":1080,"frameRate":"30.000","bandwidth":3500000,
+               "base_url":"https://upos.example/hevc1080.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":80,"codecid":7,"codecs":"avc1.640028","width":1920,"height":1080,"frameRate":"30.000","bandwidth":2200000,
+               "base_url":"https://upos.example/avc1080.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}
+            ],
+            "audio":[{"id":30232,"codecs":"mp4a.40.2","bandwidth":93079,
+              "base_url":"https://upos.example/a.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}]
+          }
+        }"#;
+        let modern_caps = CodecCaps {
+            allow_hevc: true,
+            allow_av1: false,
+            max_height: 2160,
+            max_fps: 60,
+        };
+        let root = json::parse(body).unwrap();
+        let sel_1080 = parse_dash_with_caps(&root, 80, modern_caps).unwrap();
+        assert_eq!(sel_1080.quality, 80);
+        assert_eq!(sel_1080.video.codecid, 7);
+
+        let sel_4k = parse_dash_with_caps(&root, 120, modern_caps).unwrap();
+        assert_eq!(sel_4k.quality, 120);
+        assert_eq!(sel_4k.video.codecid, 12);
+    }
+
+    #[test]
+    fn ios_default_caps_rejects_hdr_dv_8k_tracks() {
+        let body = r#"{
+          "quality":80,
+          "accept_quality":[127,126,125,80],
+          "timelength":100000,
+          "dash":{
+            "duration":100,
+            "video":[
+              {"id":127,"codecid":12,"codecs":"hvc1.2.4.L180.90","width":7680,"height":4320,"frameRate":"60.000","bandwidth":40000000,
+               "base_url":"https://upos.example/8k.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":126,"codecid":12,"codecs":"dvh1.05.06","width":3840,"height":2160,"frameRate":"60.000","bandwidth":22000000,
+               "base_url":"https://upos.example/dv.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":125,"codecid":12,"codecs":"hvc1.2.4.L150.90","width":3840,"height":2160,"frameRate":"60.000","bandwidth":18000000,
+               "base_url":"https://upos.example/hdr.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":80,"codecid":7,"codecs":"avc1.640032","width":1920,"height":1080,"frameRate":"30.000","bandwidth":2800000,
+               "base_url":"https://upos.example/v80.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}
+            ],
+            "audio":[{"id":30232,"codecs":"mp4a.40.2","bandwidth":93079,
+              "base_url":"https://upos.example/a.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}]
+          }
+        }"#;
+        let sel = parse_dash(&json::parse(body).unwrap(), 127).unwrap();
+        assert_eq!(sel.quality, 80);
+        assert_eq!(sel.accept_quality, vec![80]);
     }
 }

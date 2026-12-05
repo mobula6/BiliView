@@ -53,6 +53,7 @@ class MePage(
         val iconView: ImageView,
         val titleView: TextView,
         val subtitleView: TextView,
+        val chevronView: ImageView,
         val spec: QuickItemSpec,
     )
 
@@ -85,8 +86,6 @@ class MePage(
     private val quickHolders = ArrayList<QuickTileHolder>()
     private var settingsTileSubtitle: TextView? = null
 
-    private val footerLabel = TextView(context)
-
     private var topInsetPx = 0
     private var bottomInsetPx = 0
     private var leftInsetPx = 0
@@ -98,7 +97,7 @@ class MePage(
     private var codecSummary = ""
 
     init {
-        scrollView.isVerticalScrollBarEnabled = true
+        scrollView.isVerticalScrollBarEnabled = false
         scrollView.clipToPadding = false
         scrollView.isFillViewport = true
 
@@ -112,13 +111,6 @@ class MePage(
 
         buildProfileCard()
         buildQuickSection()
-
-        footerLabel.apply {
-            text = "BiliView 是第三方客户端，与哔哩哔哩官方无关。"
-            gravity = Gravity.CENTER
-            setPadding(0, BvTheme.dp(20), 0, BvTheme.dp(24))
-        }
-        container.addView(footerLabel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         applyTheme()
         refreshAccountUi(AccountSession.snapshot())
@@ -141,7 +133,8 @@ class MePage(
         avatarFrame.addView(avatarRing, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         profileTopRow.addView(
             avatarFrame,
-            LinearLayout.LayoutParams(BvTheme.dp(76), BvTheme.dp(76)).apply {
+            LinearLayout.LayoutParams(BvTheme.dp(68), BvTheme.dp(68)).apply {
+                gravity = Gravity.CENTER_VERTICAL
                 marginEnd = BvTheme.dp(16)
             },
         )
@@ -155,9 +148,7 @@ class MePage(
         profileName.ellipsize = TextUtils.TruncateAt.END
         profileNameRow.addView(
             profileName,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = BvTheme.dp(8)
-            },
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
         )
         vipBadge.apply {
             text = "大会员"
@@ -165,7 +156,12 @@ class MePage(
             setPadding(BvTheme.dp(6), BvTheme.dp(2), BvTheme.dp(6), BvTheme.dp(2))
             visibility = View.GONE
         }
-        profileNameRow.addView(vipBadge, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        profileNameRow.addView(
+            vipBadge,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = BvTheme.dp(8)
+            },
+        )
         profileTextCol.addView(profileNameRow, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
         profileSub.maxLines = 2
@@ -231,7 +227,7 @@ class MePage(
         container.addView(
             profileCard,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = BvTheme.dp(24)
+                bottomMargin = BvTheme.dp(20)
             },
         )
     }
@@ -239,32 +235,78 @@ class MePage(
     private fun mountActionButtons(compact: Boolean) {
         wideActionsRow.removeAllViews()
         compactActionsRow.removeAllViews()
-        val host = if (compact) compactActionsRow else wideActionsRow
-        host.addView(
-            profileHomeBtn,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(32)).apply {
-                marginEnd = BvTheme.dp(8)
-            },
-        )
-        host.addView(
-            profileLogoutBtn,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(32)),
-        )
-        host.addView(
+        compactActionsRow.visibility = View.GONE
+
+        if (compact) {
+            wideActionsRow.orientation = LinearLayout.VERTICAL
+            wideActionsRow.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            profileHomeBtn.setPadding(BvTheme.dp(10), 0, BvTheme.dp(10), 0)
+            profileLogoutBtn.setPadding(BvTheme.dp(10), 0, BvTheme.dp(10), 0)
+            profileHomeBtn.minHeight = BvTheme.dp(28)
+            profileLogoutBtn.minHeight = BvTheme.dp(28)
+            wideActionsRow.addView(
+                profileHomeBtn,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(28)).apply {
+                    bottomMargin = BvTheme.dp(6)
+                },
+            )
+            wideActionsRow.addView(
+                profileLogoutBtn,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(28)),
+            )
+        } else {
+            wideActionsRow.orientation = LinearLayout.HORIZONTAL
+            wideActionsRow.gravity = Gravity.CENTER_VERTICAL
+            profileHomeBtn.setPadding(BvTheme.dp(14), 0, BvTheme.dp(14), 0)
+            profileLogoutBtn.setPadding(BvTheme.dp(14), 0, BvTheme.dp(14), 0)
+            profileHomeBtn.minHeight = BvTheme.dp(32)
+            profileLogoutBtn.minHeight = BvTheme.dp(32)
+            wideActionsRow.addView(
+                profileHomeBtn,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(32)).apply {
+                    marginEnd = BvTheme.dp(8)
+                },
+            )
+            wideActionsRow.addView(
+                profileLogoutBtn,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(32)),
+            )
+        }
+        wideActionsRow.addView(
             profileLoginBtn,
             LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(34)),
         )
-        compactActionsRow.visibility = if (compact) View.VISIBLE else View.GONE
-        wideActionsRow.visibility = if (compact) View.GONE else View.VISIBLE
-        profileCard.minimumHeight = BvTheme.dp(if (compact) 148 else 124)
 
-        val avatarSize = BvTheme.dp(if (compact) 64 else 76)
+        val padH = BvTheme.dp(if (compact) 16 else 20)
+        val padV = BvTheme.dp(if (compact) 14 else 18)
+        profileCard.setPadding(padH, padV, padH, padV)
+
+        val avatarSize = BvTheme.dp(if (compact) 52 else 68)
         avatarFrame.layoutParams = (avatarFrame.layoutParams as LinearLayout.LayoutParams).apply {
             width = avatarSize
             height = avatarSize
+            marginEnd = BvTheme.dp(if (compact) 12 else 16)
         }
+        wideActionsRow.layoutParams = (wideActionsRow.layoutParams as LinearLayout.LayoutParams).apply {
+            marginStart = BvTheme.dp(if (compact) 10 else 12)
+        }
+        val loginPadH = BvTheme.dp(if (compact) 14 else 16)
+        profileLoginBtn.setPadding(loginPadH, 0, loginPadH, 0)
+
         clipCircle(avatarView)
         clipCircle(avatarInitial)
+        updateProfileCardLayoutState()
+    }
+
+    private fun isMainLoggedIn(snap: AccountsSnapshot): Boolean {
+        val main = snap.mainAccount()
+        return main != null && main.loggedIn && !main.expired
+    }
+
+    private fun updateProfileCardLayoutState() {
+        compactActionsRow.visibility = View.GONE
+        wideActionsRow.visibility = View.VISIBLE
+        profileCard.minimumHeight = BvTheme.dp(if (lastCompactProfile) 84 else 88)
     }
 
     private fun clipCircle(view: View) {
@@ -286,18 +328,18 @@ class MePage(
         )
 
         val specs = listOf(
-            QuickItemSpec("观看历史", "继续看没看完的", R.drawable.ic_history_24, onOpenHistory),
-            QuickItemSpec("稍后再看", "待看清单", R.drawable.ic_clock_24, onOpenWatchLater),
-            QuickItemSpec("我的收藏", "收藏夹与内容", R.drawable.ic_star_24, onOpenFavorites),
-            QuickItemSpec("设置", "外观与偏好", R.drawable.ic_settings_24, onOpenSettings),
+            QuickItemSpec("观看历史", "", R.drawable.ic_history_24, onOpenHistory),
+            QuickItemSpec("稍后再看", "", R.drawable.ic_clock_24, onOpenWatchLater),
+            QuickItemSpec("我的收藏", "", R.drawable.ic_star_24, onOpenFavorites),
+            QuickItemSpec("设置", "", R.drawable.ic_settings_24, onOpenSettings),
         )
 
         specs.forEach { spec ->
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = BvTheme.dp(106)
-                setPadding(BvTheme.dp(20), BvTheme.dp(18), BvTheme.dp(20), BvTheme.dp(18))
+                minimumHeight = BvTheme.dp(84)
+                setPadding(BvTheme.dp(20), BvTheme.dp(16), BvTheme.dp(18), BvTheme.dp(16))
                 BvComponents.applyPressFeedback(this)
                 setOnClickListener { spec.onClick() }
             }
@@ -307,7 +349,7 @@ class MePage(
             }
             card.addView(
                 iconView,
-                LinearLayout.LayoutParams(BvTheme.dp(24), BvTheme.dp(24)).apply {
+                LinearLayout.LayoutParams(BvTheme.dp(22), BvTheme.dp(22)).apply {
                     marginEnd = BvTheme.dp(14)
                 },
             )
@@ -321,6 +363,7 @@ class MePage(
                 text = spec.subtitle
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
+                visibility = View.GONE
             }
             textCol.addView(titleView)
             textCol.addView(
@@ -330,7 +373,17 @@ class MePage(
                 },
             )
             card.addView(textCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            quickHolders += QuickTileHolder(card, iconView, titleView, subView, spec)
+            val chevronView = ImageView(context).apply {
+                setImageResource(R.drawable.ic_chevron_right_16)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            card.addView(
+                chevronView,
+                LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
+                    marginStart = BvTheme.dp(8)
+                },
+            )
+            quickHolders += QuickTileHolder(card, iconView, titleView, subView, chevronView, spec)
         }
 
         quickGridContainer.orientation = LinearLayout.VERTICAL
@@ -339,7 +392,7 @@ class MePage(
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
         )
         rebuildQuickGrid(singleColumn = false)
-        settingsTileSubtitle = quickHolders.getOrNull(3)?.subtitleView
+        settingsTileSubtitle = null
     }
 
     private fun rebuildQuickGrid(singleColumn: Boolean) {
@@ -347,11 +400,13 @@ class MePage(
         quickGridContainer.removeAllViews()
         quickHolders.forEach { (it.card.parent as? ViewGroup)?.removeView(it.card) }
         val gap = BvTheme.dp(BvTheme.Layout.GRID_GAP)
+        val tileHeight = BvTheme.dp(if (singleColumn) 74 else 84)
+        quickHolders.forEach { it.card.minimumHeight = tileHeight }
         if (singleColumn) {
             quickHolders.forEachIndexed { index, holder ->
                 quickGridContainer.addView(
                     holder.card,
-                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(106)).apply {
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, tileHeight).apply {
                         if (index > 0) topMargin = gap
                     },
                 )
@@ -361,19 +416,19 @@ class MePage(
             val row2 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
             row1.addView(
                 quickHolders[0].card,
-                LinearLayout.LayoutParams(0, BvTheme.dp(106), 1f).apply { marginEnd = gap },
+                LinearLayout.LayoutParams(0, tileHeight, 1f).apply { marginEnd = gap },
             )
             row1.addView(
                 quickHolders[1].card,
-                LinearLayout.LayoutParams(0, BvTheme.dp(106), 1f),
+                LinearLayout.LayoutParams(0, tileHeight, 1f),
             )
             row2.addView(
                 quickHolders[2].card,
-                LinearLayout.LayoutParams(0, BvTheme.dp(106), 1f).apply { marginEnd = gap },
+                LinearLayout.LayoutParams(0, tileHeight, 1f).apply { marginEnd = gap },
             )
             row2.addView(
                 quickHolders[3].card,
-                LinearLayout.LayoutParams(0, BvTheme.dp(106), 1f),
+                LinearLayout.LayoutParams(0, tileHeight, 1f),
             )
             quickGridContainer.addView(
                 row1,
@@ -430,7 +485,7 @@ class MePage(
         }
 
         val effectiveContentDp = availPx.coerceAtMost(maxW) / resources.displayMetrics.density
-        val compactProfile = effectiveContentDp < 560f
+        val compactProfile = effectiveContentDp < 460f
         if (compactProfile != lastCompactProfile) {
             lastCompactProfile = compactProfile
             mountActionButtons(compactProfile)
@@ -476,14 +531,22 @@ class MePage(
         bottomInsetPx = bottomReservePx
         leftInsetPx = leftReservePx
         rightInsetPx = rightReservePx
-        scrollView.setPadding(leftReservePx, topInsetPx + BvTheme.dp(16), rightReservePx, bottomInsetPx + BvTheme.dp(24))
+        scrollView.setPadding(leftReservePx, topInsetPx + BvTheme.dp(12), rightReservePx, bottomInsetPx + BvTheme.dp(24))
         lastWidthPx = 0
         requestLayout()
     }
 
     fun updateCodecSummary(summary: String) {
         codecSummary = summary
-        updateSettingsDetails(AccountSession.snapshot())
+    }
+
+    private fun applyProfileTitleText(loggedIn: Boolean) {
+        val role = when {
+            loggedIn -> TextRole.DetailTitle
+            lastCompactProfile -> TextRole.SectionTitle
+            else -> TextRole.CommentHeading
+        }
+        BvTheme.applyText(profileName, role, ColorRole.TextPrimary)
     }
 
     private fun refreshAccountUi(snap: AccountsSnapshot) {
@@ -499,6 +562,7 @@ class MePage(
             } else {
                 "UID ${main.mid}"
             }
+            profileSub.visibility = View.VISIBLE
             profileHomeBtn.visibility = View.VISIBLE
             profileLogoutBtn.visibility = View.VISIBLE
             profileLoginBtn.visibility = View.GONE
@@ -519,24 +583,21 @@ class MePage(
             avatarInitial.text = "B"
             profileName.text = if (main != null && main.expired) "登录已过期，请重新登录" else "点击登录哔哩哔哩"
             vipBadge.visibility = View.GONE
-            profileSub.text = "扫码登录同步收藏、历史、稍后再看"
+            profileSub.text = ""
+            profileSub.visibility = View.GONE
             profileHomeBtn.visibility = View.GONE
             profileLogoutBtn.visibility = View.GONE
             profileLoginBtn.visibility = View.VISIBLE
         }
 
-        BvTheme.applyText(profileName, TextRole.DetailTitle, ColorRole.TextPrimary)
+        updateProfileCardLayoutState()
+        applyProfileTitleText(loggedIn)
         updateAvatarRing(snap)
         updateSettingsDetails(snap)
     }
 
     private fun updateSettingsDetails(@Suppress("UNUSED_PARAMETER") snap: AccountsSnapshot) {
-        val modeDesc = if (BvTheme.isDark) "深色外观" else "浅色外观"
-        settingsTileSubtitle?.text = if (codecSummary.isNotEmpty()) {
-            "$modeDesc · $codecSummary"
-        } else {
-            "$modeDesc · 外观与偏好"
-        }
+        // Subtitles on MePage quick tiles are intentionally hidden.
     }
 
     private fun updateAvatarRing(snap: AccountsSnapshot) {
@@ -566,7 +627,7 @@ class MePage(
         BvTheme.applyText(avatarInitial, TextRole.PageTitle, ColorRole.TextSecondary)
 
         val snap = AccountSession.snapshot()
-        BvTheme.applyText(profileName, TextRole.DetailTitle, ColorRole.TextPrimary)
+        applyProfileTitleText(isMainLoggedIn(snap))
         BvTheme.applyText(profileSub, TextRole.Meta, ColorRole.TextSecondary, monospacedDigits = true)
         vipBadge.background = GradientDrawable().apply {
             cornerRadius = BvTheme.dpF(BvTheme.Radius.MICRO)
@@ -576,17 +637,23 @@ class MePage(
         updateAvatarRing(snap)
 
         profileHomeBtn.background = GradientDrawable().apply {
-            cornerRadius = BvTheme.dpF(16f)
+            cornerRadius = BvTheme.dpF(if (lastCompactProfile) 14f else 16f)
             setColor(BvTheme.color(ColorRole.AccentSoft))
         }
         BvTheme.applyText(profileHomeBtn, TextRole.Button, ColorRole.AccentText)
+        if (lastCompactProfile) {
+            profileHomeBtn.textSize = 12f
+        }
 
         profileLogoutBtn.background = GradientDrawable().apply {
-            cornerRadius = BvTheme.dpF(16f)
+            cornerRadius = BvTheme.dpF(if (lastCompactProfile) 14f else 16f)
             setColor(BvTheme.color(ColorRole.ControlFill))
             setStroke(BvTheme.dp(1), ColorUtils.setAlphaComponent(BvTheme.color(ColorRole.Danger), (255 * 0.45f).toInt()))
         }
         BvTheme.applyText(profileLogoutBtn, TextRole.Button, ColorRole.Danger)
+        if (lastCompactProfile) {
+            profileLogoutBtn.textSize = 12f
+        }
 
         profileLoginBtn.background = GradientDrawable().apply {
             cornerRadius = BvTheme.dpF(17f)
@@ -598,12 +665,11 @@ class MePage(
         quickHolders.forEach { holder ->
             BvComponents.styleSurfaceCard(holder.card, radiusDp = BvTheme.Radius.PANEL, useTranslucentWhenWallpaper = true)
             holder.iconView.setColorFilter(BvTheme.color(ColorRole.Accent))
-            BvTheme.applyText(holder.titleView, TextRole.CardTitle, ColorRole.TextPrimary)
-            BvTheme.applyText(holder.subtitleView, TextRole.Micro, ColorRole.TextSecondary)
+            BvTheme.applyText(holder.titleView, TextRole.SectionTitle, ColorRole.TextPrimary)
+            holder.subtitleView.visibility = View.GONE
+            holder.chevronView.setColorFilter(BvTheme.color(ColorRole.TextTertiary))
         }
 
         updateSettingsDetails(snap)
-
-        BvTheme.applyText(footerLabel, TextRole.Micro, ColorRole.TextTertiary)
     }
 }

@@ -1,5 +1,7 @@
 package com.dsh.bilinative.ui.detail
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ClipData
@@ -7,24 +9,29 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -32,7 +39,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
-import androidx.core.view.NestedScrollingParent2
+import androidx.core.view.NestedScrollingParent3
 import androidx.core.view.NestedScrollingParentHelper
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -63,6 +70,7 @@ import com.dsh.bilinative.theme.BvTheme
 import com.dsh.bilinative.theme.BvTheme.ColorRole
 import com.dsh.bilinative.theme.BvTheme.TextRole
 import com.dsh.bilinative.ui.account.QrLoginDialog
+import com.dsh.bilinative.ui.comment.CommentDetailPanel
 import com.dsh.bilinative.ui.comment.CommentsPanel
 import com.dsh.bilinative.ui.common.BvAnchoredMenu
 import com.dsh.bilinative.ui.common.BvComponents
@@ -78,6 +86,7 @@ import com.dsh.bilinative.ui.player.BvPlayerController
 import com.dsh.bilinative.ui.player.PlayerView
 import com.dsh.bilinative.ui.search.SearchPage
 import com.dsh.bilinative.ui.space.UserSpacePage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -130,18 +139,23 @@ class VideoDetailPage(
     private val portraitTabIndicator = View(context)
     private val portraitCollapseBackBtn = BvComponents.createIconView(context, R.drawable.ic_chevron_left_18, 18, ColorRole.TextPrimary)
     private val portraitResumePill = LinearLayout(context)
-    private val portraitResumeIcon = BvComponents.createIconView(context, R.drawable.ic_play_filled_16, 12, ColorRole.Accent)
+    private val portraitResumeIcon = BvComponents.createIconView(context, R.drawable.ic_play_filled_16, 11, ColorRole.OnAccent)
     private val portraitResumeLabel = TextView(context)
+    private var portraitDetailProgress = 0f
+    private val portraitTabIndicatorBg = GradientDrawable().apply { cornerRadius = BvTheme.dpF(1.5f) }
     private val tabDivider = View(context)
     private var portraitTabAnim: ValueAnimator? = null
     private var portraitCollapsePx = 0
     private var portraitBasePlayerH = 0
     private var portraitCollapseAnimator: ValueAnimator? = null
+    private val enterTransitionGate = CompletableDeferred<Unit>()
+    private var hostDestroyed = false
     private val portraitPager = object : FrameLayout(context) {
         private var downX = 0f
         private var downY = 0f
         private var dragStartX = 0f
         private var tracking = false
+        private var lockedOutVertical = false
         private var velocityTracker: VelocityTracker? = null
         private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
@@ -151,27 +165,41 @@ class VideoDetailPage(
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || panelNav.depth > 1) return false
+            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || panelNav.depth > 1 || hasActiveImageViewer()) return false
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.x
                     downY = ev.y
                     dragStartX = ev.x
                     tracking = false
+                    lockedOutVertical = false
                     velocityTracker?.recycle()
                     velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (lockedOutVertical) return false
                     velocityTracker?.addMovement(ev)
                     val dx = ev.x - downX
                     val dy = ev.y - downY
-                    if (abs(dx) > slop * 1.2f && abs(dx) > abs(dy) * 1.4f) {
+                    if (abs(dy) > slop && abs(dy) > abs(dx) * 1.25f) {
+                        lockedOutVertical = true
+                        return false
+                    }
+                    if (abs(dx) > slop && abs(dx) > abs(dy) * 1.15f) {
                         val yieldToEdgeBack = portraitTabIndex == 1 && dx > 0f && downX <= BvTheme.dpF(36f)
                         val canTurn = !yieldToEdgeBack && ((portraitTabIndex == 0 && dx < 0f) || (portraitTabIndex == 1 && dx > 0f))
                         if (canTurn && width > 0) {
                             portraitTabAnim?.cancel()
                             tracking = true
                             dragStartX = ev.x
+                            val wPx = width.toFloat()
+                            if (portraitTabIndex == 0) {
+                                infoScroll.translationX = 0f
+                                panelNav.translationX = wPx
+                            } else {
+                                panelNav.translationX = 0f
+                                infoScroll.translationX = -wPx
+                            }
                             infoScroll.visibility = VISIBLE
                             panelNav.visibility = VISIBLE
                             parent?.requestDisallowInterceptTouchEvent(true)
@@ -183,6 +211,7 @@ class VideoDetailPage(
                     velocityTracker?.recycle()
                     velocityTracker = null
                     tracking = false
+                    lockedOutVertical = false
                 }
             }
             return false
@@ -257,13 +286,124 @@ class VideoDetailPage(
     private val titleRow = LinearLayout(context)
     private val titleView = TextView(context)
     private val descChevronBtn = BvComponents.createIconView(context, R.drawable.ic_chevron_down_20, 20, ColorRole.TextTertiary)
-    private val statsRow = LinearLayout(context)
-    private val statsPlayIcon = BvComponents.createIconView(context, R.drawable.ic_bili_play_16, 16, ColorRole.TextSecondary)
+    private inner class SingleLineAdaptiveStatsRow(context: Context) : LinearLayout(context) {
+        private var appliedTextSp = 13.0f
+
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        private fun applyMetrics(textSp: Float, iconDp: Float, iconGapDp: Float, groupGapDp: Float) {
+            appliedTextSp = textSp
+            val iconPx = BvTheme.dpF(iconDp).roundToInt().coerceAtLeast(1)
+            val iconGapPx = BvTheme.dpF(iconGapDp).roundToInt().coerceAtLeast(1)
+            val groupGapPx = BvTheme.dpF(groupGapDp).roundToInt().coerceAtLeast(1)
+            val scaledDensity = resources.displayMetrics.scaledDensity.takeIf { it > 0f } ?: resources.displayMetrics.density
+            val targetTextPx = textSp * scaledDensity
+
+            fun updateIconText(icon: ImageView, tv: TextView, gapPx: Int) {
+                (icon.layoutParams as? LayoutParams)?.let { ilp ->
+                    ilp.width = iconPx
+                    ilp.height = iconPx
+                    ilp.marginEnd = gapPx
+                    if (layoutDirection == LAYOUT_DIRECTION_RTL) {
+                        ilp.leftMargin = gapPx
+                        ilp.rightMargin = 0
+                    } else {
+                        ilp.rightMargin = gapPx
+                        ilp.leftMargin = 0
+                    }
+                }
+                if (abs(tv.textSize - targetTextPx) > 0.25f) {
+                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, textSp)
+                }
+                tv.includeFontPadding = false
+                tv.maxLines = 1
+            }
+
+            updateIconText(statsPlayIcon, statsPlayText, iconGapPx)
+            updateIconText(statsDmIcon, statsDmText, iconGapPx)
+            if (abs(statsDateText.textSize - targetTextPx) > 0.25f) {
+                statsDateText.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, textSp)
+            }
+            statsDateText.includeFontPadding = false
+            statsDateText.maxLines = 1
+            updateIconText(statsOnlineIcon, statsOnlineText, iconGapPx)
+
+            val visibleChildren = ArrayList<View>(4)
+            for (i in 0 until childCount) {
+                val c = getChildAt(i)
+                if (c.visibility != GONE) visibleChildren.add(c)
+            }
+            visibleChildren.forEachIndexed { idx, child ->
+                (child.layoutParams as? LayoutParams)?.let { lp ->
+                    val wantEnd = if (idx < visibleChildren.lastIndex) groupGapPx else 0
+                    lp.marginEnd = wantEnd
+                    if (layoutDirection == LAYOUT_DIRECTION_RTL) {
+                        lp.leftMargin = wantEnd
+                        lp.rightMargin = 0
+                    } else {
+                        lp.rightMargin = wantEnd
+                        lp.leftMargin = 0
+                    }
+                }
+            }
+        }
+
+        private fun measureTotalWidth(): Int {
+            val unspecW = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            val unspecH = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            var total = 0
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child.visibility == GONE) continue
+                measureChildWithMargins(child, unspecW, 0, unspecH, 0)
+                val lp = child.layoutParams as? MarginLayoutParams
+                total += child.measuredWidth + (lp?.leftMargin ?: 0) + (lp?.rightMargin ?: 0)
+            }
+            return total
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val availW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+            val widthMode = MeasureSpec.getMode(widthMeasureSpec)
+            applyMetrics(textSp = 13.0f, iconDp = 15.0f, iconGapDp = 3.5f, groupGapDp = 10.0f)
+
+            if (widthMode != MeasureSpec.UNSPECIFIED && availW > 0) {
+                val naturalW = measureTotalWidth()
+                if (naturalW > availW) {
+                    applyMetrics(textSp = 13.0f, iconDp = 14.0f, iconGapDp = 2.5f, groupGapDp = 6.5f)
+                    val compactW = measureTotalWidth()
+                    if (compactW > availW) {
+                        val ratio = (availW.toFloat() / compactW.coerceAtLeast(1).toFloat()).coerceIn(0.75f, 1f)
+                        val textSp = (13.0f * ratio).coerceIn(10.5f, 13.0f)
+                        val iconDp = (textSp + 1.5f).coerceIn(12.0f, 14.5f)
+                        applyMetrics(textSp = textSp, iconDp = iconDp, iconGapDp = 2.0f, groupGapDp = 5.5f)
+                        val fittedW = measureTotalWidth()
+                        if (fittedW > availW) {
+                            val ratio2 = (availW.toFloat() / fittedW.coerceAtLeast(1).toFloat()).coerceIn(0.80f, 1f)
+                            val textSp2 = (textSp * ratio2 - 0.1f).coerceIn(9.8f, 13.0f)
+                            val iconDp2 = (textSp2 + 1.2f).coerceIn(11.5f, 14.5f)
+                            applyMetrics(textSp = textSp2, iconDp = iconDp2, iconGapDp = 1.5f, groupGapDp = 4.5f)
+                        }
+                    }
+                }
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    private val statsRow = SingleLineAdaptiveStatsRow(context)
+    private val playStatGroup = LinearLayout(context)
+    private val statsPlayIcon = BvComponents.createIconView(context, R.drawable.ic_bili_play_16, 15, ColorRole.TextSecondary)
     private val statsPlayText = TextView(context)
-    private val statsDmIcon = BvComponents.createIconView(context, R.drawable.ic_bili_danmaku_16, 16, ColorRole.TextSecondary)
+    private val dmStatGroup = LinearLayout(context)
+    private val statsDmIcon = BvComponents.createIconView(context, R.drawable.ic_bili_danmaku_16, 15, ColorRole.TextSecondary)
     private val statsDmText = TextView(context)
     private val statsDateText = TextView(context)
-    private val statsOnlineIcon = BvComponents.createIconView(context, R.drawable.ic_people_16, 16, ColorRole.TextSecondary)
+    private val onlineStatGroup = LinearLayout(context)
+    private val statsOnlineIcon = BvComponents.createIconView(context, R.drawable.ic_people_16, 15, ColorRole.TextSecondary)
     private val statsOnlineText = TextView(context)
     private val actionBar = VideoActionBar(
         context = context,
@@ -296,6 +436,12 @@ class VideoDetailPage(
     private val commentsSheetSlot = FrameLayout(context)
     private val panelNav = PanelNavigationHost(context)
     private lateinit var commentsPanel: CommentsPanel
+    private val portraitImageHost = FrameLayout(context).apply {
+        clipChildren = true
+        clipToPadding = true
+        isClickable = false
+        isFocusable = false
+    }
     private val expandedInlineOverlay = FrameLayout(context)
     private var expandedInlineView: View? = null
     private val fullscreenBackdrop = View(context)
@@ -410,10 +556,10 @@ class VideoDetailPage(
     private val fsGlassRefreshRunnable = object : Runnable {
         override fun run() {
             if (!fsCommentsOpen || !isFullscreen) return
-            if (controller.isPlaying()) {
+            if (controller.exoPlayer.isPlaying) {
                 captureFullscreenCommentsGlass()
             }
-            fsGlassHandler.postDelayed(this, 450L)
+            fsGlassHandler.postDelayed(this, 33L)
         }
     }
     private val sheetOverlay = FrameLayout(context)
@@ -433,6 +579,14 @@ class VideoDetailPage(
     private var currentBottomInset = bottomInsetPx
     private var currentCopyright = 0
     private val currentTags = ArrayList<String>()
+    private var enteredInLandscape = false
+    private var fullscreenLockedLandscape = false
+    private var hasSeenPhysicalLandscapeInFullscreen = false
+    private var manualPortraitLock = false
+    private var ignoreAutoFullscreenUntilMs = 0L
+    private var orientationListener: OrientationEventListener? = null
+    private var sensorLandscapeSinceMs = 0L
+    private var sensorPortraitSinceMs = 0L
     private var loadJob: kotlinx.coroutines.Job? = null
     private var detailLoadGen = 0
 
@@ -468,10 +622,12 @@ class VideoDetailPage(
         isClickable = true
         clipChildren = false
 
-        rootColumns.clipChildren = false
-        rootColumns.clipToPadding = false
-        leftColumn.clipChildren = false
-        leftColumn.clipToPadding = false
+        rootColumns.clipChildren = true
+        rootColumns.clipToPadding = true
+        leftColumn.clipChildren = true
+        leftColumn.clipToPadding = true
+        infoScroll.clipChildren = true
+        infoScroll.clipToPadding = true
         rootColumns.setPadding(0, effectiveTopInset(), 0, 0)
         commentsCardShadowView.visibility = GONE
         addView(commentsCardShadowView, LayoutParams(0, 0))
@@ -492,6 +648,7 @@ class VideoDetailPage(
         }
 
         // Build info scroll
+        infoScroll.isVerticalScrollBarEnabled = false
         infoContent.apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, BvTheme.dp(12), 0, BvTheme.dp(24) + currentBottomInset)
@@ -579,44 +736,49 @@ class VideoDetailPage(
             bottomMargin = BvTheme.dp(6)
         })
 
-        statsRow.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
         statsPlayText.text = BvComponents.formatCount(initialCard.viewCount)
         statsDmText.text = BvComponents.formatCount(initialCard.danmakuCount)
-        statsRow.addView(statsPlayIcon, LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
-            marginEnd = BvTheme.dp(4)
-        })
-        statsRow.addView(statsPlayText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = BvTheme.dp(12)
-        })
-        statsRow.addView(statsDmIcon, LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
-            marginEnd = BvTheme.dp(4)
-        })
-        statsRow.addView(statsDmText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = BvTheme.dp(12)
-        })
-        statsRow.addView(statsDateText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = BvTheme.dp(12)
-        })
-        statsOnlineIcon.visibility = GONE
-        statsOnlineText.visibility = GONE
-        statsRow.addView(statsOnlineIcon, LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
-            marginEnd = BvTheme.dp(3)
-        })
-        statsRow.addView(statsOnlineText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        playStatGroup.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(statsPlayIcon, LinearLayout.LayoutParams(BvTheme.dp(15), BvTheme.dp(15)).apply {
+                marginEnd = BvTheme.dpF(3.5f).roundToInt()
+            })
+            addView(statsPlayText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        dmStatGroup.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(statsDmIcon, LinearLayout.LayoutParams(BvTheme.dp(15), BvTheme.dp(15)).apply {
+                marginEnd = BvTheme.dpF(3.5f).roundToInt()
+            })
+            addView(statsDmText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        onlineStatGroup.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE
+            addView(statsOnlineIcon, LinearLayout.LayoutParams(BvTheme.dp(15), BvTheme.dp(15)).apply {
+                marginEnd = BvTheme.dpF(3.5f).roundToInt()
+            })
+            addView(statsOnlineText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        statsPlayText.maxLines = 1
+        statsDmText.maxLines = 1
+        statsDateText.maxLines = 1
+        statsOnlineText.maxLines = 1
+        statsRow.addView(playStatGroup, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        statsRow.addView(dmStatGroup, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        statsRow.addView(statsDateText, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        statsRow.addView(onlineStatGroup, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         infoContent.addView(statsRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = BvTheme.dp(8)
-        })
-        infoContent.addView(actionBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = BvTheme.dp(6)
         })
 
         descWrap.apply {
             orientation = LinearLayout.VERTICAL
             visibility = GONE
-            setPadding(0, BvTheme.dp(2), 0, BvTheme.dp(10))
+            setPadding(0, BvTheme.dp(4), 0, BvTheme.dp(10))
         }
         descMetaRow.apply {
             orientation = LinearLayout.HORIZONTAL
@@ -652,6 +814,11 @@ class VideoDetailPage(
         descWrap.addView(tagsWrap, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         infoContent.addView(descWrap, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
+        infoContent.addView(actionBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = BvTheme.dp(2)
+            bottomMargin = BvTheme.dp(6)
+        })
+
         partsHeaderRow.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -660,7 +827,11 @@ class VideoDetailPage(
             setOnClickListener {
                 partsExpanded = !partsExpanded
                 partsScroll.visibility = if (partsExpanded) VISIBLE else GONE
-                partsHeaderChevron.rotation = if (partsExpanded) 180f else 0f
+                if (BvTheme.reduceMotion) {
+                    partsHeaderChevron.rotation = if (partsExpanded) 180f else 0f
+                } else {
+                    partsHeaderChevron.animate().rotation(if (partsExpanded) 180f else 0f).setDuration(180L).start()
+                }
             }
         }
         partsHeaderRow.addView(partsHeaderIcon, LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
@@ -691,67 +862,94 @@ class VideoDetailPage(
         infoContent.addView(relatedListBox, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         infoScroll.addView(infoContent)
 
-        // Portrait Tab Bar + Accent capsule indicator + collapsed back/resume pills
+        // Option A Portrait Tab Bar: back (<) + [简介 | 评论] + [▶ 立即播放] aligned cleanly in one 42dp row
+        portraitTabWrap.clipChildren = true
         portraitTabBar.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(BvTheme.dp(56), 0, BvTheme.dp(56), 0)
+            clipChildren = true
+            setPadding(BvTheme.dp(8), 0, BvTheme.dp(8), 0)
         }
         introTabBtn.apply {
             text = "简介"
             gravity = Gravity.CENTER
+            setPadding(BvTheme.dp(14), 0, BvTheme.dp(14), 0)
             setOnClickListener { selectPortraitTab(0, animated = true) }
         }
         commentTabBtn.apply {
             text = "评论"
             gravity = Gravity.CENTER
-            setOnClickListener { selectPortraitTab(1, animated = true) }
+            setPadding(BvTheme.dp(14), 0, BvTheme.dp(14), 0)
+            setOnClickListener {
+                if (portraitTabIndex == 1 && panelNav.depth > 1) {
+                    panelNav.popToRoot(animated = true)
+                } else {
+                    selectPortraitTab(1, animated = true)
+                }
+            }
         }
-        portraitTabBar.addView(introTabBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        portraitTabBar.addView(commentTabBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        portraitTabBar.addView(introTabBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        portraitTabBar.addView(commentTabBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+
         portraitTabWrap.addView(portraitTabBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        portraitTabWrap.addView(portraitTabIndicator, LayoutParams(BvTheme.dp(34), BvTheme.dpF(2.5f).toInt()).apply {
+        portraitTabWrap.addView(portraitTabIndicator, LayoutParams(BvTheme.dp(28), BvTheme.dpF(2.5f).toInt().coerceAtLeast(3)).apply {
             gravity = Gravity.BOTTOM or Gravity.START
             bottomMargin = BvTheme.dp(1)
         })
-        portraitCollapseBackBtn.apply {
-            visibility = GONE
-            alpha = 0f
-            setPadding(BvTheme.dp(5), BvTheme.dp(5), BvTheme.dp(5), BvTheme.dp(5))
-            BvComponents.applyPressFeedback(this)
-            setOnClickListener { onBack() }
-        }
-        portraitTabWrap.addView(portraitCollapseBackBtn, LayoutParams(BvTheme.dp(28), BvTheme.dp(28), Gravity.START or Gravity.CENTER_VERTICAL).apply {
-            marginStart = BvTheme.dp(6)
-        })
-        portraitResumePill.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            visibility = GONE
-            alpha = 0f
-            setPadding(BvTheme.dp(8), BvTheme.dp(3), BvTheme.dp(9), BvTheme.dp(3))
-            BvComponents.applyPressFeedback(this)
-            setOnClickListener {
-                if (controller.exoPlayer.playbackState == Player.STATE_ENDED) {
-                    controller.seekTo(0L)
-                }
-                animatePortraitCollapseTo(0)
-                controller.play()
+        portraitTabBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (portraitTabAnim == null) {
+                syncPortraitTabIndicator(animated = false)
             }
         }
-        portraitResumePill.addView(portraitResumeIcon, LinearLayout.LayoutParams(BvTheme.dp(11), BvTheme.dp(11)).apply {
-            marginEnd = BvTheme.dp(3)
-        })
-        portraitResumeLabel.text = "播放"
-        portraitResumePill.addView(portraitResumeLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        portraitTabWrap.addView(portraitResumePill, LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(24), Gravity.END or Gravity.CENTER_VERTICAL).apply {
-            marginEnd = BvTheme.dp(8)
-        })
         portraitTabWrap.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (portraitTabAnim == null) {
                 syncPortraitTabIndicator(animated = false)
             }
         }
+
+        portraitCollapseBackBtn.apply {
+            visibility = GONE
+            alpha = 0f
+            setPadding(BvTheme.dp(6), BvTheme.dp(6), BvTheme.dp(6), BvTheme.dp(6))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { onBack() }
+        }
+        portraitTabWrap.addView(
+            portraitCollapseBackBtn,
+            LayoutParams(BvTheme.dp(30), BvTheme.dp(30), Gravity.START or Gravity.CENTER_VERTICAL).apply {
+                marginStart = BvTheme.dp(6)
+            },
+        )
+        portraitResumePill.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(BvTheme.dp(12), 0, BvTheme.dp(12), 0)
+            visibility = GONE
+            alpha = 0f
+            isClickable = false
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener {
+                if (!isLandscapeSplit && !isFullscreen && portraitCollapsePx > BvTheme.dp(12)) {
+                    resumeAndExpandFromCollapsed()
+                }
+            }
+        }
+        portraitResumePill.addView(portraitResumeIcon, LinearLayout.LayoutParams(BvTheme.dp(10), BvTheme.dp(10)).apply {
+            marginEnd = BvTheme.dp(5)
+        })
+        portraitResumeLabel.apply {
+            text = "立即播放"
+            maxLines = 1
+            includeFontPadding = false
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        portraitResumePill.addView(portraitResumeLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        portraitTabWrap.addView(
+            portraitResumePill,
+            LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(28), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                marginEnd = BvTheme.dp(12)
+            },
+        )
 
         fsCommentsBackdrop.apply {
             visibility = GONE
@@ -790,14 +988,24 @@ class VideoDetailPage(
             },
             isInlineImageViewer = {
                 (inlineMode && !isFullscreen && inlineImageViewerHostProvider != null) ||
-                    isLandscapeSplit ||
-                    fsCommentsOpen
+                    isRightColumnInlineImage()
+            },
+            onTimestampSeek = { sec -> seekFromCommentTimestamp(sec) },
+            videoDurationSecProvider = {
+                (currentParts.firstOrNull { it.cid == activeCid }?.durationSec?.takeIf { it > 0L }
+                    ?: detail?.durationSec?.takeIf { it > 0L }
+                    ?: initialCard.durationSeconds).coerceAtLeast(0L)
             },
         )
         panelNav.onStackChanged = {
             if (!inlineMode) {
                 pauseNonTopInlineVideosInPanelNav()
             }
+            syncPortraitPlayerCollapse()
+        }
+        panelNav.onTransitionProgress = { progress ->
+            portraitDetailProgress = progress.coerceIn(0f, 1f)
+            syncPortraitPlayerCollapse()
         }
         panelNav.setRoot(commentsPanel)
 
@@ -854,11 +1062,113 @@ class VideoDetailPage(
         addView(sheetOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         playerView.bindMetadata(initialCard.title, initialCard.coverUrl)
-        playerView.startTicking()
 
+        if (inlineMode) {
+            enterTransitionGate.complete(Unit)
+        } else {
+            postDelayed({ enterTransitionGate.complete(Unit) }, 420L)
+        }
+
+        enteredInLandscape = isPhoneFormFactor() && (
+            isConfigLandscape() || resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
+            )
         applyLayoutMode(resources.configuration.screenWidthDp)
         applyTheme()
-        loadAllData()
+        post {
+            if (hostDestroyed) return@post
+            playerView.startTicking()
+            loadAllData()
+        }
+    }
+
+    private fun isPhoneFormFactor(): Boolean = !inlineMode && resources.configuration.smallestScreenWidthDp < 600
+
+    private fun isVerticalPhoneVideo(): Boolean =
+        isPhoneFormFactor() && playerView.getVideoAspectRatio() in 0.05f..0.85f
+
+    private fun isConfigLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private fun ensureOrientationListener() {
+        if (orientationListener != null || !isPhoneFormFactor() || hostDestroyed) return
+        val listener = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(deg: Int) {
+                if (deg == ORIENTATION_UNKNOWN || hostDestroyed || !isAttachedToWindow) return
+                val isPhysLandscape = (deg in 60..120) || (deg in 240..300)
+                val isPhysPortrait = (deg <= 30) || (deg >= 330)
+                if (!isPhysLandscape && !isPhysPortrait) return
+                val now = SystemClock.uptimeMillis()
+                if (isPhysLandscape) {
+                    sensorPortraitSinceMs = 0L
+                    if (sensorLandscapeSinceMs == 0L) sensorLandscapeSinceMs = now
+                } else {
+                    sensorLandscapeSinceMs = 0L
+                    if (sensorPortraitSinceMs == 0L) sensorPortraitSinceMs = now
+                }
+                if (isFullscreen && fullscreenLockedLandscape && !isVerticalPhoneVideo() && !pinchActive && !pinchAnimating) {
+                    if (isPhysLandscape && now - sensorLandscapeSinceMs >= 200L) {
+                        hasSeenPhysicalLandscapeInFullscreen = true
+                    } else if (isPhysPortrait && hasSeenPhysicalLandscapeInFullscreen && now - sensorPortraitSinceMs >= 300L) {
+                        setFullscreen(false, fromSensorRotation = true)
+                    }
+                } else if (!isFullscreen && manualPortraitLock && isPhysPortrait && now - sensorPortraitSinceMs >= 300L) {
+                    manualPortraitLock = false
+                    (context as? Activity)?.let { act ->
+                        if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
+                }
+            }
+        }
+        orientationListener = listener
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+        }
+    }
+
+    private fun disableOrientationListener() {
+        orientationListener?.disable()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!hostDestroyed) ensureOrientationListener()
+    }
+
+    override fun onDetachedFromWindow() {
+        disableOrientationListener()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && !hostDestroyed) {
+            ensureOrientationListener()
+        } else {
+            disableOrientationListener()
+        }
+    }
+
+    private fun handlePhoneOrientationMetrics(isLandscapeNow: Boolean): Boolean {
+        if (!isPhoneFormFactor() || pinchActive || pinchAnimating) return false
+        if (!isLandscapeNow) {
+            enteredInLandscape = false
+            ignoreAutoFullscreenUntilMs = 0L
+            if (isFullscreen && !fullscreenLockedLandscape && !isVerticalPhoneVideo()) {
+                setFullscreen(false, fromSensorRotation = true)
+                return true
+            }
+        } else {
+            if (!isFullscreen && !enteredInLandscape && !manualPortraitLock &&
+                SystemClock.uptimeMillis() >= ignoreAutoFullscreenUntilMs &&
+                !hasActiveImageViewer() && expandedInlineOverlay.visibility != VISIBLE
+            ) {
+                setFullscreen(true, fromSensorRotation = true)
+                return true
+            }
+        }
+        return false
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -873,8 +1183,14 @@ class VideoDetailPage(
                     }
                 }
             }
-            if (!isFullscreen) {
-                val wDp = (w / resources.displayMetrics.density).roundToInt()
+            val wDp = (w / resources.displayMetrics.density).roundToInt()
+            if (handlePhoneOrientationMetrics(w > h)) {
+                return
+            }
+            if (isFullscreen) {
+                syncPlayerBounds()
+                post { if (isFullscreen) syncPlayerBounds() }
+            } else {
                 applyLayoutMode(wDp)
                 post { if (!isFullscreen && !pinchActive && !pinchAnimating) syncPlayerBounds() }
             }
@@ -884,6 +1200,9 @@ class VideoDetailPage(
     fun updateLayoutMetrics(widthDp: Int, topInsetPx: Int, bottomInsetPx: Int) {
         currentTopInset = topInsetPx
         currentBottomInset = bottomInsetPx
+        if (handlePhoneOrientationMetrics(isConfigLandscape())) {
+            return
+        }
         if (!isFullscreen) {
             applyLayoutMode(widthDp)
             post { if (!isFullscreen && !pinchActive && !pinchAnimating) syncPlayerBounds() }
@@ -892,19 +1211,36 @@ class VideoDetailPage(
 
     private fun effectiveTopInset(): Int = if (inlineMode && !isFullscreen) 0 else currentTopInset
 
+    private fun dismissInlineImageViewersIn(container: ViewGroup) {
+        for (i in container.childCount - 1 downTo 0) {
+            val child = container.getChildAt(i)
+            if (child is ImageViewerOverlay) {
+                container.removeViewAt(i)
+            }
+        }
+    }
+
     private fun rightColumnImageHost(): ViewGroup = when {
         fsCommentsOpen -> fsCommentsDrawer
         isLandscapeSplit -> commentsSlot
-        else -> this
+        else -> portraitImageHost
     }
 
-    private fun isRightColumnInlineImage(): Boolean = isLandscapeSplit || fsCommentsOpen
+    private fun isRightColumnInlineImage(): Boolean = true
 
     private fun applyLayoutMode(widthDp: Int) {
         val dm = resources.displayMetrics
         val wPx = width.takeIf { it > 0 } ?: dm.widthPixels
         val hPx = height.takeIf { it > 0 } ?: dm.heightPixels
-        val wantSplit = !inlineMode && widthDp >= 820 && wPx > hPx
+        val isLandscapeNow = isConfigLandscape() || wPx > hPx
+        val wantSplit = if (isPhoneFormFactor()) {
+            if (!isLandscapeNow) {
+                enteredInLandscape = false
+            }
+            enteredInLandscape && ((wPx > hPx && widthDp >= 560) || widthDp >= 820)
+        } else {
+            !inlineMode && ((wPx > hPx && widthDp >= 560) || widthDp >= 820)
+        }
         if (rootColumns.childCount > 0 && wantSplit == isLandscapeSplit) {
             updateColumnPaddings(wantSplit, wPx)
             post { if (!isFullscreen && !pinchActive && !pinchAnimating) syncPlayerBounds() }
@@ -912,11 +1248,16 @@ class VideoDetailPage(
         }
         isLandscapeSplit = wantSplit
 
+        dismissInlineImageViewersIn(portraitImageHost)
+        dismissInlineImageViewersIn(portraitPager)
+        dismissInlineImageViewersIn(commentsSlot)
+
         (infoScroll.parent as? ViewGroup)?.removeView(infoScroll)
         (panelNav.parent as? ViewGroup)?.removeView(panelNav)
         (portraitTabWrap.parent as? ViewGroup)?.removeView(portraitTabWrap)
         (tabDivider.parent as? ViewGroup)?.removeView(tabDivider)
         (portraitPager.parent as? ViewGroup)?.removeView(portraitPager)
+        (portraitImageHost.parent as? ViewGroup)?.removeView(portraitImageHost)
         (playerSlot.parent as? ViewGroup)?.removeView(playerSlot)
         (leftColumn.parent as? ViewGroup)?.removeView(leftColumn)
         (commentsSlot.parent as? ViewGroup)?.removeView(commentsSlot)
@@ -930,16 +1271,21 @@ class VideoDetailPage(
             portraitBasePlayerH = 0
             playerView.visibility = VISIBLE
             playerView.setCollapseOverlayProgress(0f)
-            portraitResumePill.visibility = GONE
             portraitCollapseBackBtn.visibility = GONE
+            portraitCollapseBackBtn.alpha = 0f
+            portraitResumePill.visibility = GONE
+            portraitResumePill.alpha = 0f
+            portraitResumePill.isClickable = false
+            introTabBtn.translationX = 0f
+            commentTabBtn.translationX = 0f
 
             val leadPx = BvTheme.dp(24)
             val trailPx = BvTheme.dp(16)
             val topPx = maxOf(BvTheme.dp(16), currentTopInset)
             val gutterPx = BvTheme.dp(20)
             val rightW = minOf(BvTheme.dp(416), (wPx * 0.42f).toInt())
-            val leftW = (wPx - leadPx - trailPx - gutterPx - rightW).coerceAtLeast(BvTheme.dp(320))
-            val playerH = (leftW * 9f / 16f).roundToInt().coerceAtLeast(BvTheme.dp(200))
+            val leftW = (wPx - leadPx - trailPx - gutterPx - rightW).coerceAtLeast(BvTheme.dp(240))
+            val playerH = (leftW * 9f / 16f).roundToInt().coerceAtLeast(BvTheme.dp(150))
 
             rootColumns.orientation = LinearLayout.HORIZONTAL
             rootColumns.setPadding(leadPx, topPx, trailPx, 0)
@@ -1005,6 +1351,7 @@ class VideoDetailPage(
             portraitCollapsibleLayout.addView(portraitTabWrap, LayoutParams(LayoutParams.MATCH_PARENT, if (inlineMode) BvTheme.dp(38) else BvTheme.dp(42)))
             portraitCollapsibleLayout.addView(tabDivider, LayoutParams(LayoutParams.MATCH_PARENT, 1))
             portraitCollapsibleLayout.addView(portraitPager, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            portraitCollapsibleLayout.addView(portraitImageHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
             rootColumns.addView(portraitCollapsibleLayout, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
             selectPortraitTab(portraitTabIndex, animated = false)
             syncPortraitPlayerCollapse()
@@ -1034,7 +1381,8 @@ class VideoDetailPage(
         } else {
             val playerH = (wPx * 9f / 16f).roundToInt().coerceAtLeast(BvTheme.dp(180))
             portraitBasePlayerH = playerH
-            portraitCollapsePx = portraitCollapsePx.coerceIn(0, playerH)
+            val minCollapsedPlayerH = collapsedBarHeightPx().coerceAtMost(playerH)
+            portraitCollapsePx = portraitCollapsePx.coerceIn(0, (playerH - minCollapsedPlayerH).coerceAtLeast(0))
             rootColumns.setPadding(0, effectiveTopInset(), 0, 0)
             infoContent.setPadding(BvTheme.dp(16), BvTheme.dp(12), BvTheme.dp(16), BvTheme.dp(24) + currentBottomInset)
             portraitCollapsibleLayout.requestLayout()
@@ -1076,8 +1424,8 @@ class VideoDetailPage(
                 val topPx = maxOf(BvTheme.dp(16), currentTopInset)
                 val gutterPx = BvTheme.dp(20)
                 val rightW = minOf(BvTheme.dp(416), (wPx * 0.42f).toInt())
-                val leftW = (wPx - leadPx - trailPx - gutterPx - rightW).coerceAtLeast(BvTheme.dp(320))
-                val playerH = (leftW * 9f / 16f).roundToInt().coerceAtLeast(BvTheme.dp(200))
+                val leftW = (wPx - leadPx - trailPx - gutterPx - rightW).coerceAtLeast(BvTheme.dp(240))
+                val playerH = (leftW * 9f / 16f).roundToInt().coerceAtLeast(BvTheme.dp(150))
                 r.set(leadPx, topPx, leadPx + leftW, topPx + playerH)
             } else {
                 val topPx = effectiveTopInset()
@@ -1096,6 +1444,11 @@ class VideoDetailPage(
             fullscreenBackdrop.alpha = 1f
             playerView.visibility = VISIBLE
             playerView.setCollapseOverlayProgress(0f)
+            portraitCollapseBackBtn.visibility = GONE
+            portraitCollapseBackBtn.alpha = 0f
+            portraitResumePill.visibility = GONE
+            portraitResumePill.alpha = 0f
+            portraitResumePill.isClickable = false
             playerCornerRadiusPx = 0f
             playerView.clipToOutline = false
             playerView.invalidateOutline()
@@ -1119,7 +1472,9 @@ class VideoDetailPage(
             val rect = computePlayerSlotRect()
             if (rect.width() <= 0 || rect.height() <= 0) return
             val targetH = if (!isLandscapeSplit && portraitBasePlayerH > 0) {
-                (portraitBasePlayerH - portraitCollapsePx).coerceAtLeast(0)
+                (portraitBasePlayerH - portraitCollapsePx).coerceAtLeast(
+                    collapsedBarHeightPx().coerceAtMost(portraitBasePlayerH),
+                )
             } else {
                 rect.height()
             }
@@ -1135,7 +1490,13 @@ class VideoDetailPage(
             playerView.translationX = 0f
             playerView.translationY = 0f
             playerView.danmakuView.setExternalZoomScale(1f)
-            val collapsedHidden = !isLandscapeSplit && portraitBasePlayerH > 0 && targetH <= BvTheme.dp(2)
+            val maxCollapse = maxPortraitCollapsePx()
+            val collapseP = if (!isLandscapeSplit && maxCollapse > 0) {
+                (portraitCollapsePx.toFloat() / maxCollapse.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            val collapsedHidden = !isLandscapeSplit && !inlineMode && portraitBasePlayerH > 0 && collapseP >= 0.96f
             playerView.visibility = if (collapsedHidden) INVISIBLE else VISIBLE
             val layoutH = if (collapsedHidden) 0 else targetH
             if (lp.width != rect.width() || lp.height != layoutH || lp.leftMargin != rect.left || lp.topMargin != rect.top) {
@@ -1153,11 +1514,6 @@ class VideoDetailPage(
                     backLp.topMargin = bt
                     floatingBackBtn.layoutParams = backLp
                 }
-            }
-            val collapseP = if (!isLandscapeSplit && portraitBasePlayerH > 0) {
-                portraitCollapsePx.toFloat() / portraitBasePlayerH.toFloat()
-            } else {
-                0f
             }
             playerView.setCollapseOverlayProgress(collapseP)
             floatingBackBtn.visibility = if (!pinchActive && !playerView.isControlsVisibleNow() && collapseP <= 0.12f) VISIBLE else GONE
@@ -1189,17 +1545,43 @@ class VideoDetailPage(
             )
     }
 
+    private fun collapsedBarHeightPx(): Int = 0
+
+    private fun maxPortraitCollapsePx(): Int =
+        (portraitBasePlayerH - collapsedBarHeightPx().coerceAtMost(portraitBasePlayerH)).coerceAtLeast(0)
+
     private fun setPortraitCollapsePx(px: Int) {
-        val maxCollapse = portraitBasePlayerH.coerceAtLeast(0)
+        val maxCollapse = maxPortraitCollapsePx()
         val clamped = px.coerceIn(0, maxCollapse)
         if (portraitCollapsePx == clamped) return
         portraitCollapsePx = clamped
-        portraitCollapsibleLayout.requestLayout()
+        val w = portraitCollapsibleLayout.width
+        val h = portraitCollapsibleLayout.height
+        if (w > 0 && h > 0 && portraitCollapsibleLayout.isLaidOut) {
+            val minPlayerH = collapsedBarHeightPx().coerceAtMost(portraitBasePlayerH)
+            val visPlayerH = (portraitBasePlayerH - clamped).coerceAtLeast(minPlayerH)
+            val tabH = portraitTabWrap.measuredHeight.takeIf { it > 0 } ?: if (inlineMode) BvTheme.dp(38) else BvTheme.dp(42)
+            val pagerTop = visPlayerH + tabH + 1
+            val pagerH = (h - pagerTop).coerceAtLeast(0)
+            // Synchronously update bounds inside nested scroll so child's offsetInWindow matches exact delta (no feedback jitter).
+            playerSlot.layout(0, 0, w, visPlayerH)
+            portraitTabWrap.layout(0, visPlayerH, w, visPlayerH + tabH)
+            tabDivider.layout(0, visPlayerH + tabH, w, pagerTop)
+            if (portraitPager.top != pagerTop || portraitPager.width != w || portraitPager.height != pagerH) {
+                portraitPager.measure(
+                    MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(pagerH, MeasureSpec.EXACTLY),
+                )
+                portraitPager.layout(0, pagerTop, w, h)
+            }
+        } else {
+            portraitCollapsibleLayout.requestLayout()
+        }
         syncPortraitPlayerCollapse()
     }
 
     private fun animatePortraitCollapseTo(targetPx: Int) {
-        val maxCollapse = portraitBasePlayerH.coerceAtLeast(0)
+        val maxCollapse = maxPortraitCollapsePx()
         val clamped = targetPx.coerceIn(0, maxCollapse)
         portraitCollapseAnimator?.cancel()
         if (portraitCollapsePx == clamped) return
@@ -1223,23 +1605,84 @@ class VideoDetailPage(
         }
     }
 
+    private fun resumeAndExpandFromCollapsed() {
+        if (controller.exoPlayer.playbackState == Player.STATE_ENDED) {
+            controller.seekTo(0L)
+        }
+        animatePortraitCollapseTo(0)
+        controller.play()
+    }
+
+    private fun currentCollapseBarAlpha(): Float {
+        if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || inlineMode) return 0f
+        val maxCollapse = maxPortraitCollapsePx()
+        if (maxCollapse <= 0) return 0f
+        val p = (portraitCollapsePx.toFloat() / maxCollapse.toFloat()).coerceIn(0f, 1f)
+        return ((p - 0.38f) / 0.48f).coerceIn(0f, 1f)
+    }
+
+    private fun applyPortraitCollapseBarColors(barAlpha: Float) {
+        val darkGlass = darkGlassOverride && inlineMode && !isFullscreen
+        val effectiveDark = BvTheme.isDark || darkGlass
+
+        val baseWrapBg = when {
+            darkGlass -> Color.TRANSPARENT
+            inlineMode -> BvTheme.color(ColorRole.Surface)
+            else -> BvTheme.color(ColorRole.Background, dark = effectiveDark)
+        }
+        portraitTabWrap.setBackgroundColor(baseWrapBg)
+
+        val accentColor = BvTheme.color(ColorRole.Accent, dark = effectiveDark)
+        portraitTabIndicatorBg.setColor(accentColor)
+        portraitTabIndicator.background = portraitTabIndicatorBg
+
+        portraitCollapseBackBtn.setColorFilter(BvTheme.color(ColorRole.TextPrimary, dark = effectiveDark), PorterDuff.Mode.SRC_IN)
+        if (effectiveDark) {
+            val fg = BvTheme.color(ColorRole.TextPrimary, dark = true)
+            portraitResumePill.background = BvComponents.roundedBg(
+                ColorRole.ControlFill,
+                14f,
+                ColorRole.CardBorder,
+                darkOverride = true,
+            )
+            portraitResumeIcon.setColorFilter(fg, PorterDuff.Mode.SRC_IN)
+            portraitResumeLabel.setTextColor(fg)
+        } else {
+            val onAccent = BvTheme.color(ColorRole.OnAccent, dark = false)
+            portraitResumePill.background = BvComponents.roundedBg(
+                ColorRole.Accent,
+                14f,
+                darkOverride = false,
+            )
+            portraitResumeIcon.setColorFilter(onAccent, PorterDuff.Mode.SRC_IN)
+            portraitResumeLabel.setTextColor(onAccent)
+        }
+    }
+
     private fun syncPortraitPlayerCollapse() {
         if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || portraitBasePlayerH <= 0) {
-            portraitResumePill.visibility = GONE
-            portraitResumePill.alpha = 0f
             portraitCollapseBackBtn.visibility = GONE
             portraitCollapseBackBtn.alpha = 0f
+            portraitResumePill.visibility = GONE
+            portraitResumePill.alpha = 0f
+            portraitResumePill.isClickable = false
+            introTabBtn.translationX = 0f
+            commentTabBtn.translationX = 0f
+            applyPortraitCollapseBarColors(0f)
             return
         }
         val baseH = portraitBasePlayerH.coerceAtLeast(1)
-        val visH = (baseH - portraitCollapsePx).coerceAtLeast(0)
-        val p = (portraitCollapsePx.toFloat() / baseH.toFloat()).coerceIn(0f, 1f)
+        val minPlayerH = collapsedBarHeightPx().coerceAtMost(baseH)
+        val maxCollapse = maxPortraitCollapsePx().coerceAtLeast(1)
+        val visH = (baseH - portraitCollapsePx).coerceAtLeast(minPlayerH)
+        val p = (portraitCollapsePx.toFloat() / maxCollapse.toFloat()).coerceIn(0f, 1f)
         val wPx = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val topPx = effectiveTopInset()
 
         playerView.setCollapseOverlayProgress(p)
         val lp = playerView.layoutParams as? LayoutParams
-        if (visH <= BvTheme.dp(2)) {
+        val hidePlayerUnderBar = !inlineMode && p >= 0.96f
+        if (hidePlayerUnderBar) {
             playerView.visibility = INVISIBLE
             floatingBackBtn.visibility = GONE
             if (lp != null && lp.height != 0) {
@@ -1259,14 +1702,36 @@ class VideoDetailPage(
             floatingBackBtn.visibility = if (!playerView.isControlsVisibleNow() && p <= 0.12f) VISIBLE else GONE
         }
 
-        val pillAlpha = ((p - 0.45f) / 0.40f).coerceIn(0f, 1f)
-        portraitResumePill.visibility = if (pillAlpha > 0.01f) VISIBLE else GONE
-        portraitResumePill.alpha = pillAlpha
-        portraitCollapseBackBtn.visibility = if (inlineMode && pillAlpha > 0.01f) VISIBLE else GONE
-        portraitCollapseBackBtn.alpha = pillAlpha
+        val barAlpha = if (inlineMode) 0f else ((p - 0.38f) / 0.48f).coerceIn(0f, 1f)
+        val subFade = if (panelNav.depth <= 1 && portraitDetailProgress <= 0.001f) {
+            1f
+        } else {
+            (1f - portraitDetailProgress).coerceIn(0f, 1f)
+        }
+        val backAlpha = barAlpha * subFade
+        portraitCollapseBackBtn.visibility = if (backAlpha > 0.01f) VISIBLE else GONE
+        portraitCollapseBackBtn.alpha = backAlpha
+        portraitCollapseBackBtn.translationX = -BvTheme.dpF(10f) * portraitDetailProgress
+
+        val shiftPx = BvTheme.dpF(30f) * backAlpha
+        introTabBtn.translationX = shiftPx
+        commentTabBtn.translationX = shiftPx
+
+        portraitResumePill.visibility = if (barAlpha > 0.01f) VISIBLE else GONE
+        portraitResumePill.alpha = barAlpha
+        portraitResumePill.translationX = BvTheme.dpF(8f) * (1f - barAlpha)
+        portraitResumePill.isClickable = barAlpha > 0.25f
+
+        applyPortraitCollapseBarColors(barAlpha)
+        if (portraitTabAnim == null) {
+            syncPortraitTabIndicator(animated = false)
+        }
     }
 
-    private inner class PortraitCollapsibleLayout(context: Context) : FrameLayout(context), NestedScrollingParent2 {
+    private fun allowPortraitCollapseForNav(): Boolean =
+        panelNav.depth <= 1 || panelNav.topView() is CommentDetailPanel
+
+    private inner class PortraitCollapsibleLayout(context: Context) : FrameLayout(context), NestedScrollingParent3 {
         private val nestedHelper = NestedScrollingParentHelper(this)
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -1277,8 +1742,10 @@ class VideoDetailPage(
                 portraitBasePlayerH = computedBaseH
             }
             val baseH = portraitBasePlayerH.coerceAtLeast(0)
-            portraitCollapsePx = portraitCollapsePx.coerceIn(0, baseH)
-            val visPlayerH = (baseH - portraitCollapsePx).coerceAtLeast(0)
+            val minPlayerH = collapsedBarHeightPx().coerceAtMost(baseH)
+            val maxCollapse = (baseH - minPlayerH).coerceAtLeast(0)
+            portraitCollapsePx = portraitCollapsePx.coerceIn(0, maxCollapse)
+            val visPlayerH = (baseH - portraitCollapsePx).coerceAtLeast(minPlayerH)
             val tabH = if (inlineMode) BvTheme.dp(38) else BvTheme.dp(42)
             val pagerH = (h - visPlayerH - tabH - 1).coerceAtLeast(0)
 
@@ -1287,6 +1754,7 @@ class VideoDetailPage(
             portraitTabWrap.measure(wExact, MeasureSpec.makeMeasureSpec(tabH, MeasureSpec.EXACTLY))
             tabDivider.measure(wExact, MeasureSpec.makeMeasureSpec(1, MeasureSpec.EXACTLY))
             portraitPager.measure(wExact, MeasureSpec.makeMeasureSpec(pagerH, MeasureSpec.EXACTLY))
+            portraitImageHost.measure(wExact, MeasureSpec.makeMeasureSpec((h - visPlayerH).coerceAtLeast(0), MeasureSpec.EXACTLY))
             setMeasuredDimension(w, h)
         }
 
@@ -1299,6 +1767,7 @@ class VideoDetailPage(
             portraitTabWrap.layout(0, visPlayerH, w, visPlayerH + tabH)
             tabDivider.layout(0, visPlayerH + tabH, w, visPlayerH + tabH + 1)
             portraitPager.layout(0, visPlayerH + tabH + 1, w, h)
+            portraitImageHost.layout(0, visPlayerH, w, h)
         }
 
         override fun onStartNestedScroll(child: View, target: View, axes: Int, type: Int): Boolean {
@@ -1307,7 +1776,8 @@ class VideoDetailPage(
                 !isFullscreen &&
                 !pinchActive &&
                 !pinchAnimating &&
-                panelNav.depth <= 1
+                !hasActiveImageViewer() &&
+                allowPortraitCollapseForNav()
         }
 
         override fun onNestedScrollAccepted(child: View, target: View, axes: Int, type: Int) {
@@ -1317,23 +1787,42 @@ class VideoDetailPage(
 
         override fun onStopNestedScroll(target: View, type: Int) {
             nestedHelper.onStopNestedScroll(target, type)
-            if (type == ViewCompat.TYPE_TOUCH && !isLandscapeSplit && !isFullscreen && portraitBasePlayerH > 0) {
-                val frac = portraitCollapsePx.toFloat() / portraitBasePlayerH.toFloat()
+            val maxCollapse = maxPortraitCollapsePx()
+            if (type == ViewCompat.TYPE_TOUCH && !isLandscapeSplit && !isFullscreen && maxCollapse > 0) {
+                val frac = portraitCollapsePx.toFloat() / maxCollapse.toFloat()
                 if (frac > 0f && frac < 0.16f) {
                     animatePortraitCollapseTo(0)
                 } else if (frac > 0.84f && frac < 1f) {
-                    animatePortraitCollapseTo(portraitBasePlayerH)
+                    animatePortraitCollapseTo(maxCollapse)
                 }
             }
         }
 
         override fun onNestedPreScroll(target: View, dx: Int, dy: Int, consumed: IntArray, type: Int) {
-            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || panelNav.depth > 1) return
+            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || !allowPortraitCollapseForNav()) return
             if (isVideoActivelyPlaying()) return
-            if (dy > 0 && portraitCollapsePx < portraitBasePlayerH) {
-                val take = minOf(dy, portraitBasePlayerH - portraitCollapsePx)
+            val maxCollapse = maxPortraitCollapsePx()
+            if (dy > 0 && portraitCollapsePx < maxCollapse) {
+                val take = minOf(dy, maxCollapse - portraitCollapsePx)
                 setPortraitCollapsePx(portraitCollapsePx + take)
-                consumed[1] = take
+                consumed[1] += take
+            }
+        }
+
+        override fun onNestedScroll(
+            target: View,
+            dxConsumed: Int,
+            dyConsumed: Int,
+            dxUnconsumed: Int,
+            dyUnconsumed: Int,
+            type: Int,
+            consumed: IntArray,
+        ) {
+            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || !allowPortraitCollapseForNav()) return
+            if (dyUnconsumed < 0 && portraitCollapsePx > 0) {
+                val take = minOf(-dyUnconsumed, portraitCollapsePx)
+                setPortraitCollapsePx(portraitCollapsePx - take)
+                consumed[1] -= take
             }
         }
 
@@ -1345,7 +1834,7 @@ class VideoDetailPage(
             dyUnconsumed: Int,
             type: Int,
         ) {
-            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || panelNav.depth > 1) return
+            if (isLandscapeSplit || isFullscreen || pinchActive || pinchAnimating || !allowPortraitCollapseForNav()) return
             if (dyUnconsumed < 0 && portraitCollapsePx > 0) {
                 val take = minOf(-dyUnconsumed, portraitCollapsePx)
                 setPortraitCollapsePx(portraitCollapsePx - take)
@@ -1364,7 +1853,7 @@ class VideoDetailPage(
         val targetPanelX = if (targetIndex == 1) 0f else w
         val targetBtn = if (targetIndex == 0) introTabBtn else commentTabBtn
         val targetIndX = if (targetBtn.width > 0) {
-            targetBtn.left + (targetBtn.width - portraitTabIndicator.width) / 2f
+            targetBtn.left + targetBtn.translationX + (targetBtn.width - portraitTabIndicator.width) / 2f
         } else {
             portraitTabIndicator.translationX
         }
@@ -1420,10 +1909,15 @@ class VideoDetailPage(
         val darkGlass = darkGlassOverride && inlineMode && !isFullscreen
         BvTheme.applyText(introTabBtn, if (index == 0) TextRole.CommentTabActive else TextRole.CommentTab, if (index == 0) ColorRole.TextPrimary else ColorRole.TextTertiary, darkOverride = darkGlass)
         BvTheme.applyText(commentTabBtn, if (index == 1) TextRole.CommentTabActive else TextRole.CommentTab, if (index == 1) ColorRole.TextPrimary else ColorRole.TextTertiary, darkOverride = darkGlass)
+        applyPortraitCollapseBarColors(currentCollapseBarAlpha())
     }
 
     private fun selectPortraitTab(index: Int, animated: Boolean = false) {
         val prevIndex = portraitTabIndex
+        if (index != prevIndex) {
+            dismissInlineImageViewersIn(portraitImageHost)
+            dismissInlineImageViewersIn(portraitPager)
+        }
         portraitTabIndex = index
         applyPortraitTabTextStyles(index)
         if (!animated || index == prevIndex || portraitPager.width <= 0 || BvTheme.reduceMotion || isLandscapeSplit) {
@@ -1439,14 +1933,15 @@ class VideoDetailPage(
         val fromView = if (prevIndex == 0) infoScroll else panelNav
         val toView = if (index == 0) infoScroll else panelNav
         val dir = if (index > prevIndex) 1f else -1f
+        val startFromX = fromView.translationX
+        val startToX = if (toView.visibility == VISIBLE && toView.translationX != 0f) toView.translationX else dir * w
+        toView.translationX = startToX
         fromView.visibility = VISIBLE
         toView.visibility = VISIBLE
-        val startFromX = fromView.translationX
-        val startToX = if (toView.translationX != 0f) toView.translationX else dir * w
         val startIndX = portraitTabIndicator.translationX
         val targetBtn = if (index == 0) introTabBtn else commentTabBtn
         val targetIndX = if (targetBtn.width > 0) {
-            targetBtn.left + (targetBtn.width - portraitTabIndicator.width) / 2f
+            targetBtn.left + targetBtn.translationX + (targetBtn.width - portraitTabIndicator.width) / 2f
         } else {
             startIndX
         }
@@ -1485,7 +1980,7 @@ class VideoDetailPage(
     private fun syncPortraitTabIndicator(animated: Boolean) {
         val targetBtn = if (portraitTabIndex == 0) introTabBtn else commentTabBtn
         if (targetBtn.width <= 0) return
-        val x = targetBtn.left + (targetBtn.width - portraitTabIndicator.width) / 2f
+        val x = targetBtn.left + targetBtn.translationX + (targetBtn.width - portraitTabIndicator.width) / 2f
         if (animated && !BvTheme.reduceMotion && portraitTabIndicator.width > 0) {
             portraitTabIndicator.animate().cancel()
             portraitTabIndicator.animate().translationX(x).setDuration(180L).start()
@@ -1500,7 +1995,7 @@ class VideoDetailPage(
         return minOf(BvTheme.dp(356), (w * 0.42f).toInt()).coerceAtLeast(BvTheme.dp(280))
     }
 
-    private fun setFullscreen(fullscreen: Boolean) {
+    private fun setFullscreen(fullscreen: Boolean, fromSensorRotation: Boolean = false) {
         if (isFullscreen == fullscreen) return
         isFullscreen = fullscreen
         playerView.setFullscreenState(fullscreen)
@@ -1520,6 +2015,11 @@ class VideoDetailPage(
         if (fullscreen) {
             portraitCollapseAnimator?.cancel()
             portraitCollapsePx = 0
+            manualPortraitLock = false
+            ignoreAutoFullscreenUntilMs = 0L
+            sensorLandscapeSinceMs = 0L
+            sensorPortraitSinceMs = 0L
+            hasSeenPhysicalLandscapeInFullscreen = fromSensorRotation || isConfigLandscape()
             if (!inlineMode) {
                 collapseExpandedInlineView()
                 if (expandedInlineOverlay.visibility == VISIBLE) {
@@ -1535,9 +2035,17 @@ class VideoDetailPage(
                 onInlineFullscreenChanged?.invoke(this, true)
             }
             syncPlayerBounds()
+            post { if (isFullscreen) syncPlayerBounds() }
             act?.let {
-                if (it.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
-                    it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                val verticalPhoneVideo = isVerticalPhoneVideo()
+                val targetOrientation = if (fromSensorRotation || verticalPhoneVideo) {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+                fullscreenLockedLandscape = !fromSensorRotation && !verticalPhoneVideo && isPhoneFormFactor() && !enteredInLandscape
+                if (it.requestedOrientation != targetOrientation) {
+                    it.requestedOrientation = targetOrientation
                 }
                 WindowCompat.getInsetsController(it.window, this).apply {
                     systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1546,6 +2054,34 @@ class VideoDetailPage(
             }
         } else {
             if (fsCommentsOpen) toggleFullscreenCommentsDrawer(false)
+            fullscreenLockedLandscape = false
+            hasSeenPhysicalLandscapeInFullscreen = false
+            sensorLandscapeSinceMs = 0L
+            sensorPortraitSinceMs = 0L
+            act?.let {
+                val currentlyLandscape = isConfigLandscape() || width > height
+                if (!fromSensorRotation && isPhoneFormFactor() && !enteredInLandscape && !isVerticalPhoneVideo() && currentlyLandscape) {
+                    manualPortraitLock = true
+                    if (it.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                        it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
+                } else {
+                    manualPortraitLock = false
+                    if (fromSensorRotation && isPhoneFormFactor() && currentlyLandscape) {
+                        ignoreAutoFullscreenUntilMs = SystemClock.uptimeMillis() + 900L
+                    }
+                    if (it.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                        it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+                }
+                val ctrl = WindowCompat.getInsetsController(it.window, this)
+                ctrl.show(WindowInsetsCompat.Type.navigationBars())
+                ctrl.hide(WindowInsetsCompat.Type.statusBars())
+            }
+            if (width > 0) {
+                val wDp = (width / resources.displayMetrics.density).roundToInt()
+                applyLayoutMode(wDp)
+            }
             rootColumns.alpha = 1f
             rootColumns.visibility = VISIBLE
             restoreCommentsPanelToSlot()
@@ -1554,21 +2090,11 @@ class VideoDetailPage(
             }
             syncPlayerBounds()
             syncCommentsCardShadowBounds()
-            if (inlineMode || playerSlot.width <= 0 || playerSlot.height <= 0) {
-                post {
-                    if (!isFullscreen && !pinchActive && !pinchAnimating) {
-                        syncPlayerBounds()
-                        syncCommentsCardShadowBounds()
-                    }
+            post {
+                if (!isFullscreen && !pinchActive && !pinchAnimating) {
+                    syncPlayerBounds()
+                    syncCommentsCardShadowBounds()
                 }
-            }
-            act?.let {
-                if (it.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
-                    it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                }
-                val ctrl = WindowCompat.getInsetsController(it.window, this)
-                ctrl.show(WindowInsetsCompat.Type.navigationBars())
-                ctrl.hide(WindowInsetsCompat.Type.statusBars())
             }
         }
     }
@@ -1577,6 +2103,23 @@ class VideoDetailPage(
         if (pinchAnimating || isFullscreen == targetFs) return
         if (BvTheme.reduceMotion || inlineMode || width <= 0 || height <= 0) {
             setFullscreen(targetFs)
+            return
+        }
+        val aspect = playerView.getVideoAspectRatio()
+        val isVerticalVideo = aspect in 0.05f..0.85f
+        val phonePortraitRotateEnter = isPhoneFormFactor() && !isVerticalVideo && targetFs && width < height
+        val phoneLandscapeRotateExit = isPhoneFormFactor() && !isVerticalVideo && !targetFs && width > height
+        if (phonePortraitRotateEnter || phoneLandscapeRotateExit) {
+            if (!targetFs && fsCommentsOpen) toggleFullscreenCommentsDrawer(false)
+            if (targetFs) dismissActionSheets()
+            playerView.animate().setListener(null).cancel()
+            playerView.alpha = if (targetFs) 0.72f else 0.85f
+            setFullscreen(targetFs)
+            playerView.animate()
+                .alpha(1f)
+                .setDuration(BvTheme.Motion.FADE_MS)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
             return
         }
         if (!targetFs && fsCommentsOpen) toggleFullscreenCommentsDrawer(false)
@@ -1606,6 +2149,8 @@ class VideoDetailPage(
     private fun hasActiveImageViewer(): Boolean {
         if (BvOverlayBackBridge.dismissHandler != null) return true
         return containsVisibleImageViewer(commentsSlot) ||
+            containsVisibleImageViewer(portraitImageHost) ||
+            containsVisibleImageViewer(portraitPager) ||
             containsVisibleImageViewer(fsCommentsDrawer) ||
             containsVisibleImageViewer(expandedInlineOverlay) ||
             containsVisibleImageViewer(this)
@@ -1893,9 +2438,30 @@ class VideoDetailPage(
 
     private fun toggleDescExpanded() {
         descExpanded = !descExpanded
-        descWrap.visibility = if (descExpanded) VISIBLE else GONE
-        descView.maxLines = if (descExpanded) Int.MAX_VALUE else 4
-        descChevronBtn.rotation = if (descExpanded) 180f else 0f
+        descChevronBtn.animate().rotation(if (descExpanded) 180f else 0f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        if (descExpanded) {
+            descView.maxLines = Int.MAX_VALUE
+            descWrap.visibility = VISIBLE
+            if (!BvTheme.reduceMotion) {
+                descWrap.alpha = 0f
+                descWrap.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).setInterpolator(DecelerateInterpolator()).start()
+            } else {
+                descWrap.alpha = 1f
+            }
+        } else {
+            descView.maxLines = 4
+            descWrap.animate().setListener(null).cancel()
+            descWrap.visibility = GONE
+            descWrap.alpha = 1f
+        }
+    }
+
+    private fun formatFullStatsDate(epochSec: Long): String {
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = epochSec * 1000L }
+        val y = cal.get(java.util.Calendar.YEAR)
+        val m = cal.get(java.util.Calendar.MONTH) + 1
+        val d = cal.get(java.util.Calendar.DAY_OF_MONTH)
+        return String.format(java.util.Locale.US, "%04d年%d月%d日", y, m, d)
     }
 
     private fun loadAllData() {
@@ -1906,25 +2472,46 @@ class VideoDetailPage(
             if (myGen != detailLoadGen) return@launch
 
             val earlyCommentsAid = if (initialCard.aid > 0L) initialCard.aid else 0L
-            if (earlyCommentsAid > 0L) {
-                commentsPanel.load(earlyCommentsAid, initialCard.authorMid)
-            }
 
             val primaryRelDeferred = async {
                 if (initialCard.bvid.isNotBlank()) fetchPrimaryRelated(initialCard.bvid) else emptyList()
             }
-
-            // 1. Fetch view detail
-            val viewUrl = BiliCore.apiViewUrl(initialCard.bvid)
-            val viewBody = if (viewUrl != null) BvHttpClient.rawGet(viewUrl, accountSlot = -1).getOrNull() else null
-            val viewParsedJson = viewBody?.let { BiliCore.parseView(it) }
-            val parsedDetail = viewParsedJson?.let { BiliModels.parseVideoDetail(it) }
-            currentCopyright = try {
-                viewParsedJson?.let { JSONObject(it).optJSONObject("video")?.optInt("copyright", 0) } ?: 0
-            } catch (_: Throwable) {
-                0
+            val tagsDeferred = async {
+                if (initialCard.bvid.isNotBlank()) fetchVideoTags(initialCard.bvid) else emptyList()
             }
-            if (myGen != detailLoadGen) return@launch
+            val onlineDeferred = async {
+                if (initialCard.aid > 0L && initialCard.cid > 0L && initialCard.bvid.isNotBlank()) {
+                    fetchOnlineTotalText(initialCard.aid, initialCard.cid, initialCard.bvid)
+                } else {
+                    ""
+                }
+            }
+            val viewDeferred = async {
+                val viewUrl = BiliCore.apiViewUrl(initialCard.bvid)
+                val viewBody = if (viewUrl != null) BvHttpClient.rawGet(viewUrl, accountSlot = -1).getOrNull() else null
+                val viewParsedJson = viewBody?.let { BiliCore.parseView(it) }
+                val parsed = viewParsedJson?.let { BiliModels.parseVideoDetail(it) }
+                val copyright = try {
+                    viewParsedJson?.let { JSONObject(it).optJSONObject("video")?.optInt("copyright", 0) } ?: 0
+                } catch (_: Throwable) {
+                    0
+                }
+                parsed to copyright
+            }
+
+            enterTransitionGate.await()
+            if (myGen != detailLoadGen || hostDestroyed) return@launch
+
+            var loadedCommentsAid = 0L
+            if (earlyCommentsAid > 0L && !viewDeferred.isCompleted) {
+                loadedCommentsAid = earlyCommentsAid
+                commentsPanel.load(earlyCommentsAid, initialCard.authorMid)
+            }
+
+            // 1. Await prefetched view detail
+            val (parsedDetail, copyright) = viewDeferred.await()
+            currentCopyright = copyright
+            if (myGen != detailLoadGen || hostDestroyed) return@launch
 
             if (parsedDetail != null) {
                 detail = parsedDetail
@@ -1938,7 +2525,7 @@ class VideoDetailPage(
                 }
                 statsPlayText.text = BvComponents.formatCount(parsedDetail.viewCount)
                 statsDmText.text = BvComponents.formatCount(parsedDetail.danmakuCount)
-                statsDateText.text = if (parsedDetail.pubDateSec > 0L) BvComponents.formatVideoDateTime(parsedDetail.pubDateSec) else ""
+                statsDateText.text = if (parsedDetail.pubDateSec > 0L) formatFullStatsDate(parsedDetail.pubDateSec) else ""
 
                 bvCopyChip.text = parsedDetail.bvid.ifBlank { initialCard.bvid }
                 copyrightChip.text = when (currentCopyright) {
@@ -1962,37 +2549,37 @@ class VideoDetailPage(
                 renderParts(parsedDetail.parts)
                 playerView.updatePartsVisibility(parsedDetail.parts, activeCid)
 
-                // Async fetch video tags & online watchers
                 val tagTargetBvid = parsedDetail.bvid.ifBlank { initialCard.bvid }
                 launch {
-                    val tUrl = BiliCore.apiVideoTagsUrl(tagTargetBvid) ?: return@launch
-                    val tBody = BvHttpClient.rawGet(tUrl, accountSlot = -1).getOrNull() ?: return@launch
-                    val tJson = BiliCore.parseVideoTags(tBody) ?: return@launch
-                    if (myGen != detailLoadGen) return@launch
-                    val arr = try { JSONObject(tJson).optJSONArray("tags") } catch (_: Throwable) { null }
-                    currentTags.clear()
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val name = arr.optJSONObject(i)?.optString("name")?.trim().orEmpty()
-                            if (name.isNotBlank()) currentTags.add(name)
-                        }
+                    val tags = if (tagTargetBvid == initialCard.bvid && initialCard.bvid.isNotBlank()) {
+                        tagsDeferred.await()
+                    } else {
+                        fetchVideoTags(tagTargetBvid)
                     }
+                    if (myGen != detailLoadGen) return@launch
+                    currentTags.clear()
+                    currentTags.addAll(tags)
                     renderTags()
                 }
                 launch {
-                    val oUrl = BiliCore.apiOnlineTotalUrl(parsedDetail.aid, activeCid, tagTargetBvid) ?: return@launch
-                    val oBody = BvHttpClient.rawGet(oUrl, accountSlot = -1).getOrNull() ?: return@launch
-                    val oJson = BiliCore.parseOnlineTotal(oBody) ?: return@launch
-                    if (myGen != detailLoadGen) return@launch
-                    val text = try { JSONObject(oJson).optString("text") } catch (_: Throwable) { "" }
-                    if (text.isNotBlank()) {
-                        statsOnlineIcon.visibility = VISIBLE
-                        statsOnlineText.visibility = VISIBLE
-                        statsOnlineText.text = text
+                    val text = if (
+                        parsedDetail.aid == initialCard.aid &&
+                        activeCid == initialCard.cid &&
+                        tagTargetBvid == initialCard.bvid &&
+                        initialCard.aid > 0L && initialCard.cid > 0L
+                    ) {
+                        onlineDeferred.await()
                     } else {
-                        statsOnlineIcon.visibility = GONE
-                        statsOnlineText.visibility = GONE
+                        fetchOnlineTotalText(parsedDetail.aid, activeCid, tagTargetBvid)
                     }
+                    if (myGen != detailLoadGen) return@launch
+                    if (text.isNotBlank()) {
+                        onlineStatGroup.visibility = VISIBLE
+                        statsOnlineText.text = text.replace("正在看", "在看")
+                    } else {
+                        onlineStatGroup.visibility = GONE
+                    }
+                    statsRow.requestLayout()
                 }
 
                 // Start playback, videoshot, subtitles, comments
@@ -2008,7 +2595,7 @@ class VideoDetailPage(
                 playerView.subtitleView.loadForVideo(parsedDetail.aid, activeCid, parsedDetail.bvid) { tracks ->
                     playerView.updateSubtitleButtonVisibility(tracks)
                 }
-                if (parsedDetail.aid != earlyCommentsAid) {
+                if (parsedDetail.aid != loadedCommentsAid) {
                     commentsPanel.load(parsedDetail.aid, parsedDetail.authorMid)
                 } else if (parsedDetail.authorMid > 0L) {
                     commentsPanel.updateUpperMid(parsedDetail.authorMid)
@@ -2038,7 +2625,7 @@ class VideoDetailPage(
                 }
             } else if (initialCard.cid > 0L) {
                 controller.loadVideo(initialCard.bvid, initialCard.aid, initialCard.cid, initialCard.title)
-                if (initialCard.aid > 0L && initialCard.aid != earlyCommentsAid) {
+                if (initialCard.aid > 0L && initialCard.aid != loadedCommentsAid) {
                     commentsPanel.load(initialCard.aid, initialCard.authorMid)
                 }
                 launch {
@@ -2059,6 +2646,26 @@ class VideoDetailPage(
                 }
             }
         }
+    }
+
+    private suspend fun fetchVideoTags(bvid: String): List<String> {
+        val tUrl = BiliCore.apiVideoTagsUrl(bvid) ?: return emptyList()
+        val tBody = BvHttpClient.rawGet(tUrl, accountSlot = -1).getOrNull() ?: return emptyList()
+        val tJson = BiliCore.parseVideoTags(tBody) ?: return emptyList()
+        val arr = try { JSONObject(tJson).optJSONArray("tags") } catch (_: Throwable) { null } ?: return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val name = arr.optJSONObject(i)?.optString("name")?.trim().orEmpty()
+            if (name.isNotBlank()) out.add(name)
+        }
+        return out
+    }
+
+    private suspend fun fetchOnlineTotalText(aid: Long, cid: Long, bvid: String): String {
+        val oUrl = BiliCore.apiOnlineTotalUrl(aid, cid, bvid) ?: return ""
+        val oBody = BvHttpClient.rawGet(oUrl, accountSlot = -1).getOrNull() ?: return ""
+        val oJson = BiliCore.parseOnlineTotal(oBody) ?: return ""
+        return try { JSONObject(oJson).optString("text") } catch (_: Throwable) { "" }
     }
 
     private suspend fun fetchPrimaryRelated(bvid: String): List<VideoCardItem> {
@@ -2147,6 +2754,12 @@ class VideoDetailPage(
             val thumbWrap = FrameLayout(context)
             val thumb = ImageView(context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, radius)
+                    }
+                }
             }
             thumbWrap.addView(thumb, LayoutParams(coverW, coverH))
             if (item.durationText.isNotBlank()) {
@@ -2163,7 +2776,7 @@ class VideoDetailPage(
                     },
                 )
             }
-            BvImageLoader.loadCover(thumb, item.coverUrl, coverW, coverH, radius)
+            BvImageLoader.loadCover(thumb, item.coverUrl, coverW, coverH, 0f)
             row.addView(thumbWrap, LinearLayout.LayoutParams(coverW, coverH).apply {
                 marginEnd = BvTheme.dp(10)
             })
@@ -2355,7 +2968,7 @@ class VideoDetailPage(
     }
 
     override fun canInteractivePopAt(x: Float, y: Float): Boolean {
-        if (isFullscreen || expandedInlineOverlay.visibility == VISIBLE) return false
+        if (isFullscreen || expandedInlineOverlay.visibility == VISIBLE || hasActiveImageViewer()) return false
         val splitEdge = if (commentsSlot.left > 0) commentsSlot.left.toFloat() else resources.displayMetrics.widthPixels * 0.56f
         if (isLandscapeSplit && x >= splitEdge && panelNav.depth > 1) {
             return false
@@ -2464,7 +3077,7 @@ class VideoDetailPage(
         commentsPanel.setDarkGlassOverride(enabled)
         for (i in 0 until panelNav.childCount) {
             when (val child = panelNav.getChildAt(i)) {
-                is com.dsh.bilinative.ui.comment.CommentDetailPanel -> child.setDarkGlassOverride(enabled)
+                is CommentDetailPanel -> child.setDarkGlassOverride(enabled)
                 is SearchPage -> child.setDarkGlassOverride(enabled)
                 is UserSpacePage -> child.setDarkGlassOverride(enabled)
                 is DynamicDetailPanel -> child.setDarkGlassOverride(enabled)
@@ -2508,22 +3121,36 @@ class VideoDetailPage(
             fsCommentsBackdrop.visibility = VISIBLE
 
             captureFullscreenCommentsGlass()
-            fsGlassHandler.postDelayed(fsGlassRefreshRunnable, 450L)
+            fsGlassHandler.postDelayed(fsGlassRefreshRunnable, 33L)
 
             fsCommentsDrawer.translationX = drawerW.toFloat()
             fsCommentsDrawer.animate().translationX(0f).setDuration(BvTheme.Motion.PANEL_MS).start()
         } else {
             fsCommentsDrawer.animate().setListener(null).cancel()
             fsCommentsBackdrop.animate().setListener(null).cancel()
-            fsCommentsDrawer.translationX = 0f
-            fsCommentsBackdrop.alpha = 1f
-            fsCommentsDrawer.resetSurfaceCopyFlag()
-            fsCommentsDrawer.removeAllViews()
-            fsCommentsBackdrop.visibility = GONE
-            panelNav.setTransparentBackground(inlineMode)
-            propagateDarkGlassToPanelNav(false)
-            restoreCommentsPanelToSlot()
-            commentsPanel.setCompactMode(!isLandscapeSplit)
+            val drawerW = fsCommentsDrawer.width.takeIf { it > 0 } ?: fullscreenCommentsDrawerWidthPx()
+            val cleanup = {
+                fsCommentsDrawer.translationX = 0f
+                fsCommentsBackdrop.alpha = 1f
+                fsCommentsDrawer.resetSurfaceCopyFlag()
+                fsCommentsDrawer.removeAllViews()
+                fsCommentsBackdrop.visibility = GONE
+                panelNav.setTransparentBackground(inlineMode)
+                propagateDarkGlassToPanelNav(false)
+                restoreCommentsPanelToSlot()
+                commentsPanel.setCompactMode(!isLandscapeSplit)
+            }
+            if (BvTheme.reduceMotion || !fsCommentsBackdrop.isShown) {
+                cleanup()
+            } else {
+                fsCommentsBackdrop.animate().alpha(0f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+                fsCommentsDrawer.animate()
+                    .translationX(drawerW.toFloat())
+                    .setDuration(BvTheme.Motion.RELEASE_MS)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction { cleanup() }
+                    .start()
+            }
         }
         syncCommentsCardShadowBounds()
     }
@@ -2569,10 +3196,33 @@ class VideoDetailPage(
         applyTheme()
     }
 
+    override fun onHostEnterTransitionFinished() {
+        enterTransitionGate.complete(Unit)
+    }
+
+    override fun onHostWillPop() {
+        commentsPanel.onPanelDismissInputs()
+        (panelNav.topView() as? PanelContentView)?.onPanelDismissInputs()
+    }
+
     override fun onHostDestroyed() {
+        hostDestroyed = true
+        disableOrientationListener()
+        orientationListener = null
+        manualPortraitLock = false
+        fullscreenLockedLandscape = false
+        ignoreAutoFullscreenUntilMs = 0L
+        enterTransitionGate.complete(Unit)
         fsGlassHandler.removeCallbacks(fsGlassRefreshRunnable)
         collapseExpandedInlineView()
         if (!inlineMode && isFullscreen) setFullscreen(false)
+        if (!inlineMode) {
+            (context as? Activity)?.let { act ->
+                if (act.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
         panelNav.clearAll()
         playerView.stopTicking()
         controller.release()
@@ -2612,13 +3262,16 @@ class VideoDetailPage(
         statsPlayText.text = BvComponents.formatCount(nextCard.viewCount)
         statsDmText.text = BvComponents.formatCount(nextCard.danmakuCount)
         statsDateText.text = ""
-        statsOnlineIcon.visibility = GONE
-        statsOnlineText.visibility = GONE
+        onlineStatGroup.visibility = GONE
         bvCopyChip.text = nextCard.bvid
         playerView.bindMetadata(nextCard.title, nextCard.coverUrl)
         panelNav.popToRoot(animated = false)
         loadAllData()
         infoScroll.smoothScrollTo(0, 0)
+        if (!BvTheme.reduceMotion && !isLandscapeSplit) {
+            infoScroll.alpha = 0.55f
+            infoScroll.animate().alpha(1f).setDuration(BvTheme.Motion.FADE_MS).setInterpolator(DecelerateInterpolator()).start()
+        }
     }
 
     private fun pauseNonTopInlineVideosInPanelNav() {
@@ -2792,11 +3445,28 @@ class VideoDetailPage(
                 view.syncPlayerBounds()
             }
         }
+        expandedInlineOverlay.animate().setListener(null).cancel()
         expandedInlineOverlay.removeAllViews()
         expandedInlineOverlay.addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         expandedInlineOverlay.visibility = VISIBLE
         expandedInlineOverlay.bringToFront()
         sheetOverlay.bringToFront()
+        if (!BvTheme.reduceMotion) {
+            expandedInlineOverlay.alpha = 0f
+            expandedInlineOverlay.scaleX = 0.94f
+            expandedInlineOverlay.scaleY = 0.94f
+            expandedInlineOverlay.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(BvTheme.Motion.PANEL_MS)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            expandedInlineOverlay.alpha = 1f
+            expandedInlineOverlay.scaleX = 1f
+            expandedInlineOverlay.scaleY = 1f
+        }
         if (view is VideoDetailPage) {
             view.post { view.syncPlayerBounds() }
         }
@@ -2805,8 +3475,12 @@ class VideoDetailPage(
     private fun collapseExpandedInlineView() {
         val view = expandedInlineView ?: return
         expandedInlineView = null
+        expandedInlineOverlay.animate().setListener(null).cancel()
         expandedInlineOverlay.removeAllViews()
         expandedInlineOverlay.visibility = GONE
+        expandedInlineOverlay.alpha = 1f
+        expandedInlineOverlay.scaleX = 1f
+        expandedInlineOverlay.scaleY = 1f
         when (view) {
             is UserSpacePage -> {
                 view.setInlineExpandedState(false)
@@ -2824,6 +3498,21 @@ class VideoDetailPage(
         if (view is VideoDetailPage) {
             view.post { view.syncPlayerBounds() }
         }
+    }
+
+    private fun seekFromCommentTimestamp(seconds: Long) {
+        val sec = seconds.coerceAtLeast(0L)
+        controller.seekTo(sec * 1000L)
+        if (!isLandscapeSplit && !isFullscreen && portraitCollapsePx > 0) {
+            animatePortraitCollapseTo(0)
+        }
+        controller.play()
+        val label = if (sec >= 3600L) {
+            String.format(java.util.Locale.US, "%d:%02d:%02d", sec / 3600L, (sec % 3600L) / 60L, sec % 60L)
+        } else {
+            String.format(java.util.Locale.US, "%02d:%02d", sec / 60L, sec % 60L)
+        }
+        BvComponents.showToast(this, "已跳转至 $label")
     }
 
     private fun openLinkTarget(rawTarget: String) {
@@ -3146,6 +3835,7 @@ class VideoDetailPage(
         BvTheme.applyText(statsDmText, TextRole.DetailMeta, ColorRole.TextSecondary, monospacedDigits = true, darkOverride = darkGlass)
         BvTheme.applyText(statsDateText, TextRole.DetailMeta, ColorRole.TextSecondary, monospacedDigits = true, darkOverride = darkGlass)
         BvTheme.applyText(statsOnlineText, TextRole.DetailMeta, ColorRole.TextSecondary, monospacedDigits = true, darkOverride = darkGlass)
+        statsRow.requestLayout()
         BvTheme.applyText(descView, TextRole.Body, ColorRole.TextSecondary, darkOverride = darkGlass)
         BvTheme.applyText(bvCopyChip, TextRole.Meta, ColorRole.TextSecondary, monospacedDigits = true, darkOverride = darkGlass)
         bvCopyChip.background = BvComponents.roundedBg(ColorRole.ControlFill, 6f, darkOverride = darkGlass)
@@ -3156,11 +3846,9 @@ class VideoDetailPage(
         BvComponents.tintIcon(partsHeaderChevron, ColorRole.TextTertiary, darkOverride = darkGlass)
         relatedDivider.setBackgroundColor(BvTheme.color(ColorRole.Separator, dark = effectiveDark))
         tabDivider.setBackgroundColor(BvTheme.color(ColorRole.Separator, dark = effectiveDark))
-        portraitTabIndicator.background = BvComponents.roundedBg(ColorRole.Accent, 1.5f, darkOverride = darkGlass)
-        BvComponents.tintIcon(portraitCollapseBackBtn, ColorRole.TextPrimary, darkOverride = darkGlass)
-        portraitResumePill.background = BvComponents.roundedBg(ColorRole.AccentSoft, 12f, darkOverride = darkGlass)
-        BvComponents.tintIcon(portraitResumeIcon, ColorRole.AccentText, darkOverride = darkGlass)
-        BvTheme.applyText(portraitResumeLabel, TextRole.Micro, ColorRole.AccentText, darkOverride = darkGlass)
+        portraitTabIndicator.background = portraitTabIndicatorBg
+        BvTheme.applyText(portraitResumeLabel, TextRole.Badge, ColorRole.OnAccent)
+        portraitResumeLabel.typeface = BvTheme.semiboldTypeface()
         fsCommentsBackdrop.setBackgroundColor(BvTheme.color(ColorRole.Overlay))
         fsCommentsDrawer.applyTheme()
         commentsBorderOverlay.background = GradientDrawable().apply {
@@ -3181,6 +3869,7 @@ class VideoDetailPage(
         } else {
             BvTheme.applyText(introTabBtn, if (portraitTabIndex == 0) TextRole.CommentTabActive else TextRole.CommentTab, if (portraitTabIndex == 0) ColorRole.TextPrimary else ColorRole.TextTertiary, darkOverride = darkGlass)
             BvTheme.applyText(commentTabBtn, if (portraitTabIndex == 1) TextRole.CommentTabActive else TextRole.CommentTab, if (portraitTabIndex == 1) ColorRole.TextPrimary else ColorRole.TextTertiary, darkOverride = darkGlass)
+            applyPortraitCollapseBarColors(currentCollapseBarAlpha())
         }
         panelNav.applyTheme()
         renderTags()
@@ -3188,9 +3877,13 @@ class VideoDetailPage(
         renderRelatedVideos()
     }
 
-    private class TagFlowLayout(context: Context) : ViewGroup(context) {
-        private val hGap = BvTheme.dp(8)
-        private val vGap = BvTheme.dp(8)
+    private class TagFlowLayout(
+        context: Context,
+        private val hGapDp: Int = 8,
+        private val vGapDp: Int = 8,
+    ) : ViewGroup(context) {
+        private val hGap = BvTheme.dp(hGapDp)
+        private val vGap = BvTheme.dp(vGapDp)
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val maxW = MeasureSpec.getSize(widthMeasureSpec)

@@ -9,7 +9,7 @@ if [ "$BUILD_TYPE" != "debug" ] && [ "$BUILD_TYPE" != "release" ]; then
   exit 1
 fi
 
-VERSION="${BILI_VERSION:-1.1.0}"
+VERSION="${BILI_VERSION:-1.1.1}"
 ABIS="${BILI_ABIS:-arm64-v8a,armeabi-v7a}"
 if [ "$BUILD_TYPE" = "release" ]; then
   AUTOMATION="${BILI_AUTOMATION:-0}"

@@ -2,6 +2,31 @@
 
 All notable changes to BiliView are documented in this file.
 
+## [1.1.1] - 2026-12-06
+
+Android UX, phone adaptation, playback smoothness, and 80Hz progressive top-edge blur update (`minSdk 26` / `targetSdk 35`).
+
+### Added
+- **Home Progressive Gaussian Top Blur (`ProgressiveTopBlurLayout` + fused Rust kernel)**:
+  - Fixed-location pure progressive Gaussian blur across the top `~7.5%` edge (up to `~14dp` defocus, preserving 100% original color/brightness with no black gradient or opacity fade) driven by a single-pass fixed-point Rust kernel (`bili_progressive_top_blur` in `core/src/blur.rs`), pre-baked background slice, double-buffered hardware `SRC_OVER` compositing (no `saveLayer`), and fast `VideoCardView.drawIntoBlurStrip`.
+- **Dock & Grid Customization (`DockCustomizePage` / `BvDockConfig`)**:
+  - Added customizable floating Dock item visibility and status/trailing module toggles, plus global Home & Dynamic grid column preferences (defaults: 2 columns on tablet, 2 columns Home / 1 column Dynamic on phone portrait, 2 columns on landscape).
+- **Phone Auto-Fullscreen & Playback Buffering UI**:
+  - Phone `VideoDetailPage` now enters fullscreen automatically on landscape rotation and returns to portrait detail when rotated upright, while keeping the two-column layout when opened directly from landscape Home.
+  - Added 3-layer cached buffering progress bars (`BvScrubberView` / `BvMiniProgressView`), expanded Media3 `DefaultLoadControl` buffering windows (`20s–60s`), and a centered `"加载中..."` indicator when playback stalls.
+
+### Improved
+- **Smooth `2x` Danmaku & Legacy AVC Compatibility**:
+  - Replaced `DanmakuView` hard clock snapping with a monotonic rolling-rate PLL clock to eliminate `2x` long-press scrolling danmaku double-hitches, and improved H.264/AVC compatibility rules for Snapdragon 820 / older MediaCodec decoders (`core/src/dash.rs`).
+- **Real-Time 30fps Comments Blur & Zero-Alloc Dock Backdrop**:
+  - Upgraded `BvGlassView` fullscreen comments `PixelCopy` capture to zero-allocation double buffering with EMA temporal smoothing at `~30fps` while video plays, and eliminated per-33ms `Canvas` / `BitmapShader` allocations during Dock scroll updates.
+- **Comments, Search, Dynamic, Me & Personal Feeds**:
+  - Added `BvCommentMetaCache` bare-ID (`BV`/`av`/`cv`) resolution, portrait full-panel comment image preview covering the intro/comment tab bar, and readable full-date video stats (`yyyy 年 M 月 d 日` + views / danmaku / viewers).
+  - Kept `DynamicPage` top bar and category strip docked strictly at scroll top; fixed `SearchPage` result overlap, back-navigation flash, and follow-scroll header collapse; compacted `MePage` right-aligned Profile/Sign-out controls next to UID; removed redundant Play/"包含"/Delete buttons in `HistoryPage` / `WatchLaterPage` / `FavoritesPage` in favor of smooth long-press actions; styled the full-width paused `"立即播放"` bar, theme-aware double-back exit toast, and checkmark-free unsupported link toast.
+
+### Compatibility
+- Verified on **LG V20** (Snapdragon 820 / Android 11 API 30 / `1440×2560` 80Hz) alongside the MatePad 10.4 baseline; `174` offline Rust unit tests pass; `ios/` sources remain unchanged (iPad continues on `v1.0.0`).
+
 ## [1.1.0] - 2026-12-05
 
 First public release of the native **Android client** (`minSdk 26` / `targetSdk 35`) sharing the zero-dependency Rust core with iPad.

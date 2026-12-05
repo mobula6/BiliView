@@ -110,6 +110,8 @@ data class DanmakuRenderItem(
     val y: Float,
     val width: Float,
     val height: Float,
+    val spawnMs: Long = 0L,
+    val lifeMs: Long = 9000L,
 )
 
 data class SubtitleTrackInfo(
@@ -207,6 +209,8 @@ data class CommentJumpUrl(
     val title: String,
     val url: String,
     val isSearch: Boolean,
+    val icon: String = "",
+    val kind: Int = 0,
 )
 
 data class CommentAtTarget(
@@ -253,6 +257,14 @@ data class CommentItem(
     val jumpUrls: List<CommentJumpUrl>,
     val atTargets: List<CommentAtTarget> = emptyList(),
     val pictures: List<CommentPicture>,
+    val upReplied: Boolean = false,
+    val noteCvid: Long = 0L,
+    val noteUrl: String = "",
+    val voteTitle: String = "",
+    val voteCount: Long = 0L,
+    val cardLabel: String = "",
+    val fansMedalName: String = "",
+    val fansMedalLevel: Int = 0,
 )
 
 data class CommentListSnapshot(
@@ -630,10 +642,12 @@ object BiliModels {
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val rgb = item.optInt("c", 0xFFFFFF)
+            val mode = item.optInt("mode", 1)
+            val defaultLife = if (mode == 1) 9000L else 4200L
             out.add(
                 DanmakuRenderItem(
                     id = item.optLong("id"),
-                    mode = item.optInt("mode", 1),
+                    mode = mode,
                     text = item.optString("t"),
                     colorInt = (0xFF000000L.toInt() or (rgb and 0x00FFFFFF)),
                     fontSize = item.optDouble("fs", 18.0).toFloat(),
@@ -641,6 +655,8 @@ object BiliModels {
                     y = item.optDouble("y", 0.0).toFloat(),
                     width = item.optDouble("w", 0.0).toFloat(),
                     height = item.optDouble("h", 0.0).toFloat(),
+                    spawnMs = item.optLong("s", 0L),
+                    lifeMs = item.optLong("l", defaultLife).coerceAtLeast(1L),
                 )
             )
         }
@@ -881,6 +897,14 @@ object BiliModels {
             jumpUrls = jumpUrls,
             atTargets = atTargets,
             pictures = pictures,
+            upReplied = obj.optBoolean("up_replied", false),
+            noteCvid = obj.optLong("note_cvid", 0L),
+            noteUrl = obj.optString("note_url"),
+            voteTitle = obj.optString("vote_title"),
+            voteCount = obj.optLong("vote_count", 0L),
+            cardLabel = obj.optString("card_label"),
+            fansMedalName = obj.optString("fans_medal_name"),
+            fansMedalLevel = obj.optInt("fans_medal_level", 0),
         )
     }
 
@@ -925,6 +949,8 @@ object BiliModels {
                     title = j.optString("title"),
                     url = j.optString("url"),
                     isSearch = j.optBoolean("is_search", false),
+                    icon = normalizeHttps(j.optString("icon")),
+                    kind = j.optInt("kind", 0),
                 )
             )
         }

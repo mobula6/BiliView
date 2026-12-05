@@ -404,7 +404,7 @@ class DynamicCardView @JvmOverloads constructor(
             videoCard.visibility = View.VISIBLE
             if (video.coverUrl != lastVideoCoverUrl) {
                 lastVideoCoverUrl = video.coverUrl
-                BvImageLoader.loadCover(videoCover, video.coverUrl, BvTheme.dp(124), BvTheme.dp(74), BvTheme.dpF(BvTheme.Radius.CONTROL))
+                BvImageLoader.loadCover(videoCover, video.coverUrl, BvTheme.dp(124), BvTheme.dp(74), 0f)
             }
             videoDuration.text = video.durationText
             videoDuration.visibility = if (video.durationText.isNotEmpty()) View.VISIBLE else View.GONE
@@ -447,7 +447,7 @@ class DynamicCardView @JvmOverloads constructor(
                 quoteVideoRow.visibility = View.VISIBLE
                 if (qVid.coverUrl != lastQuoteVideoCoverUrl) {
                     lastQuoteVideoCoverUrl = qVid.coverUrl
-                    BvImageLoader.loadCover(quoteVideoCover, qVid.coverUrl, BvTheme.dp(92), BvTheme.dp(54), BvTheme.dpF(BvTheme.Radius.BADGE))
+                    BvImageLoader.loadCover(quoteVideoCover, qVid.coverUrl, BvTheme.dp(92), BvTheme.dp(54), 0f)
                 }
                 quoteVideoTitle.text = qVid.title
                 quoteVideoMeta.text = buildList {
@@ -631,7 +631,7 @@ class DynamicCardView @JvmOverloads constructor(
             reqH = maxHPx
             reqW = (maxHPx * aspectRatio).roundToInt().coerceAtLeast(BvTheme.dp(80))
         }
-        BvImageLoader.loadCover(iv, img.url, reqW, reqH, BvTheme.dpF(BvTheme.Radius.COVER))
+        BvImageLoader.loadCover(iv, img.url, reqW, reqH, 0f)
 
         val isLongImage = img.width > 0 && img.height > img.width * 2
         if (overflowCount > 0) {
@@ -693,7 +693,7 @@ class DynamicCardView @JvmOverloads constructor(
                     if (i < limit - 1) marginEnd = BvTheme.dp(6)
                 },
             )
-            BvImageLoader.loadCover(thumb, images[i].url, BvTheme.dp(68), BvTheme.dp(68), BvTheme.dpF(BvTheme.Radius.CONTROL))
+            BvImageLoader.loadCover(thumb, images[i].url, BvTheme.dp(68), BvTheme.dp(68), 0f)
         }
     }
 

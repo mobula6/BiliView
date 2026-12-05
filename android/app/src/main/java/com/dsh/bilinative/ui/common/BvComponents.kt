@@ -2,8 +2,10 @@ package com.dsh.bilinative.ui.common
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.PorterDuff
@@ -19,14 +21,18 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.DrawableRes
 import androidx.core.graphics.ColorUtils
+import androidx.recyclerview.widget.RecyclerView
 import com.dsh.bilinative.R
 import com.dsh.bilinative.theme.BvBackgroundManager
 import com.dsh.bilinative.theme.BvTheme
@@ -35,8 +41,11 @@ import com.dsh.bilinative.theme.BvTheme.TextRole
 import java.lang.ref.WeakReference
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Decoupled bridge allowing modal overlays (e.g. ImageViewerOverlay) attached above
@@ -44,6 +53,35 @@ import kotlin.math.min
  */
 object BvOverlayBackBridge {
     var dismissHandler: (() -> Boolean)? = null
+}
+
+/**
+ * Global IME visibility bridge notified by Activity root inset observer and consumed by
+ * Dock/player views without coupling to Activity directly.
+ */
+object BvImeVisibilityBridge {
+    fun interface Listener {
+        fun onImeVisibilityChanged(visible: Boolean)
+    }
+
+    private val listeners = CopyOnWriteArraySet<Listener>()
+    private var lastVisible: Boolean? = null
+
+    fun addListener(listener: Listener) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners.remove(listener)
+    }
+
+    fun notifyChanged(visible: Boolean) {
+        if (lastVisible == visible) return
+        lastVisible = visible
+        for (listener in listeners) {
+            listener.onImeVisibilityChanged(visible)
+        }
+    }
 }
 
 data class SubpageHeaderHolder(
@@ -396,7 +434,13 @@ object BvComponents {
         )
     }
 
-    fun showToast(host: View, message: String, isError: Boolean = false) {
+    fun showToast(
+        host: View,
+        message: String,
+        isError: Boolean = false,
+        centered: Boolean = false,
+        showIcon: Boolean = true,
+    ) {
         if (message.isBlank()) return
         val targetParent = (host as? ViewGroup)
             ?: (host.rootView as? ViewGroup)
@@ -407,41 +451,49 @@ object BvComponents {
         }
 
         val ctx = host.context
+        val bgRole = if (isError) ColorRole.Danger else ColorRole.BackgroundElevated
+        val borderRole = if (isError) null else ColorRole.CardBorder
+        val textRole = if (isError) ColorRole.OnAccent else ColorRole.TextPrimary
         val pill = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(ColorRole.TextPrimary, BvTheme.Radius.COVER)
-            setPadding(BvTheme.dp(16), BvTheme.dp(12), BvTheme.dp(16), BvTheme.dp(12))
-            elevation = BvTheme.dpF(6f)
+            background = roundedBg(bgRole, BvTheme.Radius.COVER, borderRole)
+            setPadding(BvTheme.dp(16), BvTheme.dp(11), BvTheme.dp(16), BvTheme.dp(11))
+            elevation = BvTheme.dpF(8f)
             alpha = 0f
             isClickable = false
             isFocusable = false
         }
-        val icon = createIconView(
-            context = ctx,
-            resId = if (isError) R.drawable.ic_alert_circle_16 else R.drawable.ic_check_16,
-            sizeDp = 16,
-            tintRole = if (isError) ColorRole.Danger else ColorRole.Success,
-        )
-        pill.addView(
-            icon,
-            LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
-                marginEnd = BvTheme.dp(8)
-            },
-        )
+        if (showIcon) {
+            val icon = createIconView(
+                context = ctx,
+                resId = if (isError) R.drawable.ic_alert_circle_16 else R.drawable.ic_check_16,
+                sizeDp = 16,
+                tintRole = if (isError) ColorRole.OnAccent else ColorRole.Success,
+            )
+            pill.addView(
+                icon,
+                LinearLayout.LayoutParams(BvTheme.dp(16), BvTheme.dp(16)).apply {
+                    marginEnd = BvTheme.dp(8)
+                },
+            )
+        }
         val label = TextView(ctx).apply {
             text = message
             maxLines = 2
-            BvTheme.applyText(this, TextRole.Meta, ColorRole.Background)
+            gravity = if (centered && !showIcon) Gravity.CENTER else Gravity.START
+            BvTheme.applyText(this, if (centered) TextRole.Button else TextRole.Meta, textRole)
         }
         pill.addView(label, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            if (centered) Gravity.CENTER else (Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL),
         ).apply {
-            bottomMargin = BvTheme.dp(24)
+            if (!centered) {
+                bottomMargin = BvTheme.dp(24)
+            }
             marginStart = BvTheme.dp(16)
             marginEnd = BvTheme.dp(16)
         }
@@ -450,6 +502,16 @@ object BvComponents {
 
         if (BvTheme.reduceMotion) {
             pill.alpha = 1f
+        } else if (centered) {
+            pill.scaleX = 0.92f
+            pill.scaleY = 0.92f
+            pill.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(BvTheme.Motion.RELEASE_MS)
+                .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                .start()
         } else {
             pill.translationY = BvTheme.dpF(6f)
             pill.animate().alpha(1f).translationY(0f).setDuration(BvTheme.Motion.FADE_MS).start()
@@ -459,7 +521,11 @@ object BvComponents {
             if (BvTheme.reduceMotion) {
                 (pill.parent as? ViewGroup)?.removeView(pill)
             } else {
-                pill.animate().alpha(0f).setDuration(160L).setListener(object : AnimatorListenerAdapter() {
+                val exitAnim = pill.animate().alpha(0f).setDuration(160L)
+                if (centered) {
+                    exitAnim.scaleX(0.95f).scaleY(0.95f)
+                }
+                exitAnim.setListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
                         (pill.parent as? ViewGroup)?.removeView(pill)
                     }
@@ -475,18 +541,30 @@ object BvComponents {
  * 1:1 port of iOS `BNFilterPillBar`: 32dp height horizontal scrollable capsule pills (r=16dp).
  */
 class BvFilterPillBar(context: Context) : HorizontalScrollView(context) {
+    private val trackHost = FrameLayout(context)
+    private val selectionPill = View(context).apply {
+        isClickable = false
+        isFocusable = false
+        visibility = GONE
+    }
     private val row = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
     }
     private val buttons = ArrayList<TextView>()
     private var darkGlassOverride = false
+    private var pillAnimator: ValueAnimator? = null
+    private var pillHasPlaced = false
+    private var curPillLeft = 0f
+    private var curPillWidth = 0f
 
     var selectedIndex: Int = 0
         set(value) {
             if (value < 0 || value >= buttons.size) return
+            val changed = field != value
             field = value
             applyTheme()
+            placeSelectionPill(animated = changed && pillHasPlaced)
         }
 
     var onSelectionChanged: ((Int) -> Unit)? = null
@@ -500,10 +578,20 @@ class BvFilterPillBar(context: Context) : HorizontalScrollView(context) {
     init {
         isHorizontalScrollBarEnabled = false
         clipToPadding = false
-        addView(row, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        trackHost.addView(selectionPill, FrameLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, Gravity.TOP or Gravity.START))
+        trackHost.addView(row, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(trackHost, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        row.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (pillAnimator == null) {
+                placeSelectionPill(animated = false)
+            }
+        }
     }
 
     fun setTitles(titles: List<String>) {
+        pillAnimator?.cancel()
+        pillAnimator = null
+        pillHasPlaced = false
         row.removeAllViews()
         buttons.clear()
         val pillH = BvTheme.dp(32)
@@ -516,6 +604,7 @@ class BvFilterPillBar(context: Context) : HorizontalScrollView(context) {
                 maxLines = 1
                 setPadding(padH, 0, padH, 0)
                 minHeight = pillH
+                setBackgroundColor(Color.TRANSPARENT)
                 BvComponents.applyPressFeedback(this)
                 setOnClickListener {
                     if (selectedIndex != index) {
@@ -532,6 +621,7 @@ class BvFilterPillBar(context: Context) : HorizontalScrollView(context) {
         }
         if (selectedIndex >= buttons.size) selectedIndex = 0
         applyTheme()
+        post { placeSelectionPill(animated = false) }
     }
 
     fun setSelectedIndex(index: Int, notify: Boolean = false) {
@@ -545,16 +635,75 @@ class BvFilterPillBar(context: Context) : HorizontalScrollView(context) {
 
     fun applyTheme() {
         val dark = darkGlassOverride
+        selectionPill.background = BvComponents.roundedBg(ColorRole.AccentSoft, 16f, darkOverride = dark)
         for ((index, btn) in buttons.withIndex()) {
             val active = index == selectedIndex
+            btn.setBackgroundColor(Color.TRANSPARENT)
             if (active) {
-                btn.background = BvComponents.roundedBg(ColorRole.AccentSoft, 16f, darkOverride = dark)
                 BvTheme.applyText(btn, TextRole.CommentMeta, ColorRole.AccentText, darkOverride = dark)
             } else {
-                btn.setBackgroundColor(Color.TRANSPARENT)
                 BvTheme.applyText(btn, TextRole.Meta, ColorRole.TextSecondary, darkOverride = dark)
             }
         }
+    }
+
+    private fun placeSelectionPill(animated: Boolean) {
+        val target = buttons.getOrNull(selectedIndex)
+        if (target == null || target.width <= 0 || target.height <= 0) {
+            selectionPill.visibility = GONE
+            return
+        }
+        val tLeft = target.left.toFloat()
+        val tWidth = target.width.toFloat().coerceAtLeast(1f)
+        val tTop = target.top
+        val tHeight = target.height.coerceAtLeast(1)
+        selectionPill.visibility = VISIBLE
+
+        if (width > 0 && row.width > width) {
+            val scrollXTarget = (target.left + target.width / 2 - width / 2).coerceIn(0, (row.width - width).coerceAtLeast(0))
+            if (animated && !BvTheme.reduceMotion) smoothScrollTo(scrollXTarget, 0) else scrollTo(scrollXTarget, 0)
+        }
+
+        if (!animated || !pillHasPlaced || BvTheme.reduceMotion || !isAttachedToWindow) {
+            pillAnimator?.cancel()
+            applyPillRect(tLeft, tTop, tWidth, tHeight)
+            pillHasPlaced = true
+            return
+        }
+
+        val sLeft = curPillLeft
+        val sWidth = curPillWidth
+        pillAnimator?.cancel()
+        pillAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 260L
+            interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            addUpdateListener { a ->
+                val f = a.animatedFraction
+                applyPillRect(sLeft + (tLeft - sLeft) * f, tTop, sWidth + (tWidth - sWidth) * f, tHeight)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (pillAnimator === animation) pillAnimator = null
+                }
+            })
+            start()
+        }
+    }
+
+    private fun applyPillRect(left: Float, top: Int, widthPx: Float, heightPx: Int) {
+        curPillLeft = left
+        curPillWidth = widthPx
+        val wInt = widthPx.toInt().coerceAtLeast(1)
+        val lp = selectionPill.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(wInt, heightPx, Gravity.TOP or Gravity.START)
+        if (lp.width != wInt || lp.height != heightPx || lp.topMargin != top) {
+            lp.width = wInt
+            lp.height = heightPx
+            lp.topMargin = top
+            lp.leftMargin = 0
+            selectionPill.layoutParams = lp
+        }
+        selectionPill.translationX = left
     }
 }
 
@@ -686,6 +835,8 @@ interface PopInterceptable {
     fun onHostBackPressed(): Boolean = false
     fun onHostThemeChanged() {}
     fun onHostDestroyed() {}
+    fun onHostEnterTransitionFinished() {}
+    fun onHostWillPop() {}
 }
 
 /**
@@ -696,11 +847,26 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
     private val stack = ArrayList<View>()
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var trackingSwipe = false
+    private var lockedOutVertical = false
     private var downX = 0f
     private var downY = 0f
     private var lastX = 0f
     private var velocityTracker: VelocityTracker? = null
     private var animating = false
+    private val edgeShadowWidthPx = BvTheme.dpF(10f)
+    private val edgeShadowView = View(context).apply {
+        background = GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(
+                ColorUtils.setAlphaComponent(BvTheme.PURE_BLACK, 0),
+                ColorUtils.setAlphaComponent(BvTheme.PURE_BLACK, 0x28),
+            ),
+        )
+        isClickable = false
+        isFocusable = false
+        visibility = GONE
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
 
     var onDepthChanged: ((Int) -> Unit)? = null
     var rootUnderlayView: View? = null
@@ -708,6 +874,38 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
 
     init {
         elevation = BvTheme.dpF(12f)
+        addView(
+            edgeShadowView,
+            LayoutParams(edgeShadowWidthPx.roundToInt().coerceAtLeast(1), LayoutParams.MATCH_PARENT, Gravity.START),
+        )
+    }
+
+    private fun hideEdgeShadow() {
+        edgeShadowView.animate().cancel()
+        if (edgeShadowView.visibility != GONE) {
+            edgeShadowView.visibility = GONE
+        }
+        edgeShadowView.translationX = -edgeShadowWidthPx
+    }
+
+    private fun syncEdgeShadowFor(activeTop: View?) {
+        if (activeTop == null || activeTop.visibility != VISIBLE || activeTop.translationX <= 1f) {
+            hideEdgeShadow()
+            return
+        }
+        val topIdx = indexOfChild(activeTop)
+        val shadowIdx = indexOfChild(edgeShadowView)
+        if (topIdx >= 0 && shadowIdx != topIdx - 1) {
+            if (shadowIdx >= 0) removeViewAt(shadowIdx)
+            val targetIdx = indexOfChild(activeTop).coerceAtLeast(0)
+            val lp = edgeShadowView.layoutParams
+                ?: LayoutParams(edgeShadowWidthPx.roundToInt().coerceAtLeast(1), LayoutParams.MATCH_PARENT, Gravity.START)
+            addView(edgeShadowView, targetIdx, lp)
+        }
+        if (edgeShadowView.visibility != VISIBLE) {
+            edgeShadowView.visibility = VISIBLE
+        }
+        edgeShadowView.translationX = activeTop.left + activeTop.translationX - edgeShadowWidthPx
     }
 
     val depth: Int get() = stack.size
@@ -750,6 +948,10 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             }
             underlay?.translationX = 0f
             view.translationX = 0f
+            hideEdgeShadow()
+            if (stack.contains(view)) {
+                (view as? PopInterceptable)?.onHostEnterTransitionFinished()
+            }
             return
         }
 
@@ -757,40 +959,83 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
         animating = true
         val w = width.toFloat()
         view.translationX = w
-        view.animate()
-            .translationX(0f)
-            .setDuration(BvTheme.Motion.PAGE_MS)
-            .setInterpolator(DecelerateInterpolator(1.6f))
-            .setListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    view.animate().setListener(null)
-                    if (isRootUnderlay && stack.isNotEmpty()) {
-                        underlay?.visibility = INVISIBLE
-                        underlay?.alpha = 0f
-                    } else if (!isRootUnderlay) {
-                        prev?.visibility = GONE
+        syncEdgeShadowFor(view)
+        val startSlide = {
+            if (!view.isAttachedToWindow || stack.lastOrNull() !== view) {
+                if (isRootUnderlay && stack.isNotEmpty()) {
+                    underlay?.visibility = INVISIBLE
+                    underlay?.alpha = 0f
+                } else if (!isRootUnderlay) {
+                    prev?.visibility = GONE
+                }
+                underlay?.animate()?.setListener(null)?.cancel()
+                underlay?.translationX = 0f
+                view.translationX = 0f
+                animating = false
+                hideEdgeShadow()
+                if (stack.contains(view) && view.isAttachedToWindow) {
+                    (view as? PopInterceptable)?.onHostEnterTransitionFinished()
+                }
+            } else {
+                var enterFinished = false
+                fun finishEnter() {
+                    if (enterFinished) return
+                    enterFinished = true
+                    view.animate().setListener(null).setUpdateListener(null)
+                    underlay?.animate()?.setListener(null)?.cancel()
+                    if (stack.contains(view)) {
+                        if (isRootUnderlay && stack.isNotEmpty()) {
+                            underlay?.visibility = INVISIBLE
+                            underlay?.alpha = 0f
+                        } else if (!isRootUnderlay) {
+                            prev?.visibility = GONE
+                        }
                     }
                     underlay?.translationX = 0f
+                    view.translationX = 0f
                     animating = false
+                    hideEdgeShadow()
+                    if (stack.contains(view) && view.isAttachedToWindow) {
+                        (view as? PopInterceptable)?.onHostEnterTransitionFinished()
+                    }
                 }
+                view.animate()
+                    .translationX(0f)
+                    .setDuration(BvTheme.Motion.PAGE_MS)
+                    .setInterpolator(DecelerateInterpolator(1.6f))
+                    .setUpdateListener { syncEdgeShadowFor(view) }
+                    .setListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            finishEnter()
+                        }
 
-                override fun onAnimationCancel(animation: Animator) {
-                    view.animate().setListener(null)
-                    underlay?.translationX = 0f
-                    animating = false
-                }
-            })
-            .start()
-        underlay?.animate()
-            ?.translationX(-w * BvTheme.Motion.PARALLAX_RATIO)
-            ?.setDuration(BvTheme.Motion.PAGE_MS)
-            ?.setInterpolator(DecelerateInterpolator(1.6f))
-            ?.start()
+                        override fun onAnimationCancel(animation: Animator) {
+                            finishEnter()
+                        }
+                    })
+                    .start()
+                underlay?.animate()
+                    ?.translationX(-w * BvTheme.Motion.PARALLAX_RATIO)
+                    ?.setDuration(BvTheme.Motion.PAGE_MS)
+                    ?.setInterpolator(DecelerateInterpolator(1.6f))
+                    ?.start()
+            }
+        }
+        val vto = view.viewTreeObserver
+        vto.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val observer = if (view.viewTreeObserver.isAlive) view.viewTreeObserver else vto
+                if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                startSlide()
+                return true
+            }
+        })
     }
 
     fun pop(animated: Boolean = true): Boolean {
         if (stack.isEmpty() || animating) return false
         val top = stack.removeAt(stack.lastIndex)
+        (top as? PopInterceptable)?.onHostWillPop()
         val under = resolveUnderlay(alreadyRemovedTop = true)
         val isRootUnderlay = stack.isEmpty()
         revealUnderlay(under, isRootUnderlay)
@@ -799,6 +1044,7 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             removeView(top)
             (top as? PopInterceptable)?.onHostDestroyed()
             under?.translationX = 0f
+            hideEdgeShadow()
             if (isRootUnderlay) {
                 onRootPopProgress?.invoke(1f)
             }
@@ -820,12 +1066,31 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             ?.setInterpolator(DecelerateInterpolator(1.5f))
             ?.start()
 
+        var popFinished = false
+        fun finishPop() {
+            if (popFinished) return
+            popFinished = true
+            top.animate().setListener(null).setUpdateListener(null)
+            under?.animate()?.setListener(null)?.cancel()
+            removeView(top)
+            (top as? PopInterceptable)?.onHostDestroyed()
+            under?.translationX = 0f
+            animating = false
+            hideEdgeShadow()
+            if (isRootUnderlay) {
+                onRootPopProgress?.invoke(1f)
+            }
+            onDepthChanged?.invoke(stack.size)
+        }
+
+        syncEdgeShadowFor(top)
         top.animate().cancel()
         top.animate()
             .translationX(w)
             .setDuration(BvTheme.Motion.PAGE_MS)
             .setInterpolator(DecelerateInterpolator(1.5f))
             .setUpdateListener {
+                syncEdgeShadowFor(top)
                 if (isRootUnderlay && w > 0f) {
                     val p = (top.translationX / w).coerceIn(startFrac, 1f)
                     onRootPopProgress?.invoke(p)
@@ -833,24 +1098,47 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             }
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    top.animate().setListener(null).setUpdateListener(null)
-                    removeView(top)
-                    (top as? PopInterceptable)?.onHostDestroyed()
-                    under?.translationX = 0f
-                    animating = false
-                    if (isRootUnderlay) {
-                        onRootPopProgress?.invoke(1f)
-                    }
-                    onDepthChanged?.invoke(stack.size)
+                    finishPop()
                 }
 
                 override fun onAnimationCancel(animation: Animator) {
-                    top.animate().setListener(null).setUpdateListener(null)
-                    animating = false
+                    finishPop()
                 }
             })
             .start()
         return true
+    }
+
+    fun removeAllMatching(predicate: (View) -> Boolean) {
+        var removed = false
+        for (i in stack.indices.reversed()) {
+            val v = stack[i]
+            if (predicate(v)) {
+                stack.removeAt(i)
+                v.animate().cancel()
+                removeView(v)
+                (v as? PopInterceptable)?.onHostDestroyed()
+                removed = true
+            }
+        }
+        if (!removed) return
+        if (stack.isEmpty()) {
+            rootUnderlayView?.let {
+                it.animate().cancel()
+                it.visibility = VISIBLE
+                it.alpha = 1f
+                it.translationX = 0f
+            }
+            onRootPopProgress?.invoke(1f)
+        } else {
+            val top = stack.last()
+            top.animate().cancel()
+            top.visibility = VISIBLE
+            top.alpha = 1f
+            top.translationX = 0f
+        }
+        hideEdgeShadow()
+        onDepthChanged?.invoke(stack.size)
     }
 
     fun popAllImmediate() {
@@ -866,6 +1154,7 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             it.alpha = 1f
             it.translationX = 0f
         }
+        hideEdgeShadow()
         onRootPopProgress?.invoke(1f)
         onDepthChanged?.invoke(0)
     }
@@ -885,17 +1174,24 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
                 downY = ev.y
                 lastX = ev.x
                 trackingSwipe = false
+                lockedOutVertical = false
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
             }
             MotionEvent.ACTION_MOVE -> {
+                if (lockedOutVertical) return false
                 velocityTracker?.addMovement(ev)
                 val dx = ev.x - downX
                 val dy = ev.y - downY
                 val edgeZone = downX <= BvTheme.dpF(36f)
+                if (!edgeZone && abs(dy) > touchSlop && abs(dy) > abs(dx) * 1.15f) {
+                    lockedOutVertical = true
+                    return false
+                }
                 val allowed = (top as? PopInterceptable)?.canInteractivePopAt(downX, downY) ?: true
                 if (allowed && dx > touchSlop && (edgeZone || dx > abs(dy) * 1.6f)) {
                     trackingSwipe = true
+                    (top as? PopInterceptable)?.onHostWillPop()
                     val under = resolveUnderlay(alreadyRemovedTop = false)
                     val isRootUnderlay = stack.size == 1
                     revealUnderlay(under, isRootUnderlay)
@@ -905,6 +1201,7 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
                     if (isRootUnderlay) {
                         onRootPopProgress?.invoke(0f)
                     }
+                    syncEdgeShadowFor(top)
                     return true
                 }
             }
@@ -929,6 +1226,7 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             MotionEvent.ACTION_MOVE -> {
                 val dx = (event.x - downX).coerceAtLeast(0f)
                 top.translationX = dx
+                syncEdgeShadowFor(top)
                 if (width > 0) {
                     val progress = (dx / width.toFloat()).coerceIn(0f, 1f)
                     under?.translationX = -width * BvTheme.Motion.PARALLAX_RATIO * (1f - progress)
@@ -953,7 +1251,13 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
                 if (shouldPop) {
                     pop(animated = true)
                 } else {
-                    top.animate().translationX(0f).setDuration(BvTheme.Motion.PANEL_MS).start()
+                    top.animate().translationX(0f).setDuration(BvTheme.Motion.PANEL_MS)
+                        .setUpdateListener { syncEdgeShadowFor(top) }
+                        .withEndAction {
+                            top.animate().setUpdateListener(null)
+                            hideEdgeShadow()
+                        }
+                        .start()
                     if (isRootUnderlay) {
                         onRootPopProgress?.invoke(0f)
                     }
@@ -975,5 +1279,174 @@ class NavigationHostView(context: Context) : FrameLayout(context) {
             }
         }
         return true
+    }
+}
+
+/**
+ * Centers a single child horizontally and caps its measured width to `maxWidthDp` inside [onMeasure]
+ * so orientation/configuration changes never get stuck at stale `onSizeChanged` widths.
+ */
+class MaxWidthFrameLayout(
+    context: Context,
+    private var maxWidthDp: Int = 820,
+) : FrameLayout(context) {
+    fun setMaxWidthDp(dpValue: Int) {
+        if (maxWidthDp != dpValue) {
+            maxWidthDp = dpValue
+            requestLayout()
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val availW = MeasureSpec.getSize(widthMeasureSpec)
+        val mode = MeasureSpec.getMode(widthMeasureSpec)
+        val maxPx = BvTheme.dp(maxWidthDp)
+        val cappedSpec = if (mode != MeasureSpec.UNSPECIFIED && maxPx > 0 && availW > maxPx) {
+            MeasureSpec.makeMeasureSpec(maxPx, MeasureSpec.EXACTLY)
+        } else {
+            widthMeasureSpec
+        }
+        super.onMeasure(cappedSpec, heightMeasureSpec)
+        if (mode != MeasureSpec.UNSPECIFIED) {
+            setMeasuredDimension(resolveSize(availW, widthMeasureSpec), measuredHeight)
+        }
+    }
+}
+
+/**
+ * Pure GPU collapsible subpage header controller:
+ * Overlays `headerView` above the scrolling container and translates/fades it smoothly 1:1 with scroll.
+ */
+class CollapsibleHeaderHelper(
+    private val headerView: View,
+    private val extraGapDp: Int = 4,
+) {
+    private var collapseOffset = 0f
+    private var snapAnimator: ValueAnimator? = null
+    private var attachedScroll: View? = null
+    private var lastAppliedTopPad = -1
+    private var extraGapPx = BvTheme.dp(extraGapDp)
+    private var autoApplyTopPadding = true
+    private var onTopPaddingChanged: ((Int) -> Unit)? = null
+    private var onCollapseOffsetChanged: ((Float) -> Unit)? = null
+
+    fun desiredTopPaddingPx(): Int = headerView.height.coerceAtLeast(0) + extraGapPx
+
+    fun currentCollapseOffset(): Float = collapseOffset
+
+    private fun applyProgress() {
+        val maxCollapse = headerView.height.toFloat().coerceAtLeast(1f)
+        collapseOffset = collapseOffset.coerceIn(0f, maxCollapse)
+        headerView.translationY = -collapseOffset
+        val fadeDist = (maxCollapse * 0.78f).coerceAtLeast(1f)
+        val a = (1f - collapseOffset / fadeDist).coerceIn(0f, 1f)
+        headerView.alpha = a
+        headerView.isEnabled = collapseOffset < maxCollapse * 0.55f
+        onCollapseOffsetChanged?.invoke(collapseOffset)
+    }
+
+    private fun snapToNearestEdge(nearTop: Boolean) {
+        val maxCollapse = headerView.height.toFloat().coerceAtLeast(1f)
+        if (collapseOffset <= 0.5f || collapseOffset >= maxCollapse - 0.5f) return
+        val target = if (nearTop || collapseOffset < maxCollapse * 0.45f) 0f else maxCollapse
+        snapAnimator?.cancel()
+        if (BvTheme.reduceMotion || !headerView.isAttachedToWindow) {
+            collapseOffset = target
+            applyProgress()
+            return
+        }
+        val start = collapseOffset
+        snapAnimator = ValueAnimator.ofFloat(start, target).apply {
+            duration = 180L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                collapseOffset = anim.animatedValue as Float
+                applyProgress()
+            }
+            start()
+        }
+    }
+
+    fun reset() {
+        snapAnimator?.cancel()
+        collapseOffset = 0f
+        headerView.translationY = 0f
+        headerView.alpha = 1f
+        headerView.isEnabled = true
+        onCollapseOffsetChanged?.invoke(0f)
+    }
+
+    fun syncTopPadding() {
+        val v = attachedScroll ?: return
+        val wantTop = desiredTopPaddingPx()
+        if (wantTop > extraGapPx && wantTop != lastAppliedTopPad) {
+            lastAppliedTopPad = wantTop
+            if (autoApplyTopPadding && v.paddingTop != wantTop) {
+                v.setPadding(v.paddingLeft, wantTop, v.paddingRight, v.paddingBottom)
+            }
+            onTopPaddingChanged?.invoke(wantTop)
+        }
+    }
+
+    fun attachScrollView(
+        scrollView: ScrollView,
+        applyAutoTopPadding: Boolean = true,
+        onCollapseChanged: ((Float) -> Unit)? = null,
+        onTopChanged: ((Int) -> Unit)? = null,
+    ) {
+        attachedScroll = scrollView
+        autoApplyTopPadding = applyAutoTopPadding
+        onCollapseOffsetChanged = onCollapseChanged
+        onTopPaddingChanged = onTopChanged
+        scrollView.clipToPadding = false
+        val settleRunnable = Runnable {
+            val topThreshold = (headerView.height * 0.6f).toInt()
+            snapToNearestEdge(nearTop = scrollView.scrollY <= topThreshold)
+        }
+        headerView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncTopPadding()
+        }
+        scrollView.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            val maxCollapse = headerView.height.toFloat().coerceAtLeast(1f)
+            snapAnimator?.cancel()
+            collapseOffset = scrollY.toFloat().coerceIn(0f, maxCollapse)
+            applyProgress()
+            scrollView.removeCallbacks(settleRunnable)
+            scrollView.postDelayed(settleRunnable, 130L)
+        }
+    }
+
+    fun attachRecyclerView(
+        recyclerView: RecyclerView,
+        applyAutoTopPadding: Boolean = true,
+        onCollapseChanged: ((Float) -> Unit)? = null,
+        onTopChanged: ((Int) -> Unit)? = null,
+    ) {
+        attachedScroll = recyclerView
+        autoApplyTopPadding = applyAutoTopPadding
+        onCollapseOffsetChanged = onCollapseChanged
+        onTopPaddingChanged = onTopChanged
+        recyclerView.clipToPadding = false
+        headerView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncTopPadding()
+        }
+        recyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                val maxCollapse = headerView.height.toFloat().coerceAtLeast(1f)
+                snapAnimator?.cancel()
+                collapseOffset = if (!rv.canScrollVertically(-1)) {
+                    0f
+                } else {
+                    rv.computeVerticalScrollOffset().toFloat().coerceIn(0f, maxCollapse)
+                }
+                applyProgress()
+            }
+
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    snapToNearestEdge(nearTop = !rv.canScrollVertically(-1))
+                }
+            }
+        })
     }
 }

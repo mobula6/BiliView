@@ -165,6 +165,7 @@ class DynamicDetailPanel(
     private val galleryUrls = ArrayList<String>()
 
     init {
+        isClickable = true
         mainColumn.orientation = LinearLayout.VERTICAL
 
         // 48dp centered header bar + back + comment jump capsule
@@ -710,7 +711,7 @@ class DynamicDetailPanel(
             videoCard.visibility = View.VISIBLE
             if (video.coverUrl != lastVideoCoverUrl) {
                 lastVideoCoverUrl = video.coverUrl
-                BvImageLoader.loadCover(videoCover, video.coverUrl, BvTheme.dp(124), BvTheme.dp(74), BvTheme.dpF(BvTheme.Radius.CONTROL))
+                BvImageLoader.loadCover(videoCover, video.coverUrl, BvTheme.dp(124), BvTheme.dp(74), 0f)
             }
             videoDuration.text = video.durationText
             videoDuration.visibility = if (video.durationText.isNotEmpty()) View.VISIBLE else View.GONE
@@ -743,7 +744,7 @@ class DynamicDetailPanel(
                 quoteVideoRow.visibility = View.VISIBLE
                 if (qVid.coverUrl != lastQuoteVideoCoverUrl) {
                     lastQuoteVideoCoverUrl = qVid.coverUrl
-                    BvImageLoader.loadCover(quoteVideoCover, qVid.coverUrl, BvTheme.dp(92), BvTheme.dp(54), BvTheme.dpF(BvTheme.Radius.BADGE))
+                    BvImageLoader.loadCover(quoteVideoCover, qVid.coverUrl, BvTheme.dp(92), BvTheme.dp(54), 0f)
                 }
                 quoteVideoTitle.text = qVid.title
                 quoteVideoMeta.text = buildList {
@@ -775,7 +776,7 @@ class DynamicDetailPanel(
                             if (i < limit - 1) marginEnd = BvTheme.dp(6)
                         },
                     )
-                    BvImageLoader.loadCover(thumb, origin.imageItems[i].url, BvTheme.dp(68), BvTheme.dp(68), BvTheme.dpF(BvTheme.Radius.CONTROL))
+                    BvImageLoader.loadCover(thumb, origin.imageItems[i].url, BvTheme.dp(68), BvTheme.dp(68), 0f)
                 }
             } else {
                 quoteThumbsRow.visibility = View.GONE
@@ -914,7 +915,7 @@ class DynamicDetailPanel(
         }
         tile.addView(iv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         val decodePx = BvTheme.dp(decodeSizeDp)
-        BvImageLoader.loadCover(iv, im.url, decodePx, decodePx, BvTheme.dpF(BvTheme.Radius.COVER))
+        BvImageLoader.loadCover(iv, im.url, decodePx, decodePx, 0f)
 
         if (im.width > 0 && im.height > im.width * 2) {
             val longBadge = TextView(context).apply {
@@ -957,7 +958,7 @@ class DynamicDetailPanel(
             setBackgroundColor(BvTheme.color(ColorRole.Skeleton))
             clipRounded(this, BvTheme.Radius.CONTROL)
         }
-        BvImageLoader.loadCover(cov, v.coverUrl, BvTheme.dp(124), BvTheme.dp(74), BvTheme.dpF(BvTheme.Radius.CONTROL))
+        BvImageLoader.loadCover(cov, v.coverUrl, BvTheme.dp(124), BvTheme.dp(74), 0f)
         box.addView(cov, LinearLayout.LayoutParams(BvTheme.dp(124), BvTheme.dp(74)).apply { marginEnd = BvTheme.dp(12) })
         val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         val t = TextView(context).apply {
@@ -1157,12 +1158,16 @@ class DynamicDetailPanel(
             onOpenVideo = onOpenVideo,
             onOpenUserSpace = onOpenUserSpace,
             onSearchWord = onSearchWord,
-            inlineMode = true,
+            inlineMode = inlineMode,
             onOpenUrl = onOpenUrl,
             scrollToComments = false,
             imageViewerHostProvider = imageViewerHostProvider,
             isInlineImageViewer = isInlineImageViewer,
         )
+        if (!inlineMode) {
+            nested.applyInsets(topInsetPx)
+        }
+        nested.setDarkGlassOverride(darkGlassOverride)
         pushOverlay(nested)
     }
 
@@ -1249,15 +1254,27 @@ class DynamicDetailPanel(
         val dark = darkGlassOverride && inlineMode
         val effectiveDark = BvTheme.isDark || dark
         val hasWall = BvBackgroundManager.hasWallpaper()
-        val bg = when {
+        val useOpaqueBackdrop = !inlineMode && !darkGlassOverride
+        if (useOpaqueBackdrop) {
+            BvBackgroundManager.applyOpaquePageBackdrop(this)
+        } else {
+            val bg = when {
+                dark -> Color.TRANSPARENT
+                inlineMode && hasWall -> Color.TRANSPARENT
+                inlineMode -> BvTheme.color(ColorRole.Surface)
+                else -> BvTheme.color(ColorRole.Background)
+            }
+            setBackgroundColor(bg)
+        }
+        val innerBg = when {
+            useOpaqueBackdrop -> Color.TRANSPARENT
             dark -> Color.TRANSPARENT
             inlineMode && hasWall -> Color.TRANSPARENT
             inlineMode -> BvTheme.color(ColorRole.Surface)
             else -> BvTheme.color(ColorRole.Background)
         }
-        setBackgroundColor(bg)
-        mainColumn.setBackgroundColor(bg)
-        bodyWrap.setBackgroundColor(bg)
+        mainColumn.setBackgroundColor(innerBg)
+        bodyWrap.setBackgroundColor(innerBg)
         blocksContainer.setBackgroundColor(Color.TRANSPARENT)
         val themeChanged = lastThemeDark != null && lastThemeDark != effectiveDark
         if (themeChanged) {
@@ -1328,6 +1345,7 @@ class DynamicDetailPanel(
         BvTheme.applyText(statsLabel, TextRole.Meta, ColorRole.TextTertiary, monospacedDigits = true, darkOverride = dark)
         bodyBottomDivider.setBackgroundColor(BvTheme.color(ColorRole.ControlFill, dark = effectiveDark))
 
+        commentsPanel.setInsideSurfaceCard(inlineMode || (useOpaqueBackdrop && hasWall))
         commentsPanel.setDarkGlassOverride(dark)
         commentsPanel.applyTheme()
         for (i in 0 until overlaySlot.childCount) {

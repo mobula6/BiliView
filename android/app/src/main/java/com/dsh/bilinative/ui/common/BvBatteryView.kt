@@ -63,6 +63,7 @@ class BvBatteryView @JvmOverloads constructor(
 
     private var level: Int = -1
     private var isCharging: Boolean = false
+    private var compact: Boolean = false
     private var labelText: String = "--"
 
     private val outlineRect = RectF()
@@ -89,7 +90,8 @@ class BvBatteryView @JvmOverloads constructor(
     }
 
     private fun configurePaint() {
-        textPaint.textSize = BvTheme.spF(BvTheme.TextRole.Badge.sp)
+        val textSp = if (compact && !onMedia) 8.5f else BvTheme.TextRole.Badge.sp
+        textPaint.textSize = BvTheme.spF(textSp)
         textPaint.typeface = BvTheme.semiboldTypeface()
         borderPaint.strokeWidth = BvTheme.dpF(1f)
     }
@@ -97,6 +99,15 @@ class BvBatteryView @JvmOverloads constructor(
     fun setOnMediaStyle(onMedia: Boolean) {
         if (this.onMedia == onMedia) return
         this.onMedia = onMedia
+        configurePaint()
+        requestLayout()
+        invalidate()
+    }
+
+    fun setCompactStyle(compact: Boolean) {
+        if (this.compact == compact) return
+        this.compact = compact
+        configurePaint()
         requestLayout()
         invalidate()
     }
@@ -130,11 +141,27 @@ class BvBatteryView @JvmOverloads constructor(
         invalidate()
     }
 
-    private fun bodyWidthDp(): Float = if (onMedia) 32f else 36f
-    private fun bodyHeightDp(): Float = if (onMedia) 14f else 16f
+    private fun bodyWidthDp(): Float = when {
+        onMedia -> 32f
+        compact -> 30f
+        else -> 36f
+    }
+
+    private fun bodyHeightDp(): Float = when {
+        onMedia -> 14f
+        compact -> 13.5f
+        else -> 16f
+    }
+
     private fun nubWidthDp(): Float = 2f
-    private fun nubHeightDp(): Float = if (onMedia) 5f else 6f
-    private fun leftBalancePadDp(): Float = if (onMedia) 0f else (1f + nubWidthDp())
+
+    private fun nubHeightDp(): Float = when {
+        onMedia -> 5f
+        compact -> 5f
+        else -> 6f
+    }
+
+    private fun leftBalancePadDp(): Float = if (onMedia || compact) 0f else (1f + nubWidthDp())
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val totalW = BvTheme.dpF(leftBalancePadDp() + bodyWidthDp() + 1f + nubWidthDp()).roundToInt()

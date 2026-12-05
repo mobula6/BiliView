@@ -44,6 +44,8 @@ class CommentsPanel(
     private val onPopReplyPanel: (() -> Unit)? = null,
     private val imageViewerHostProvider: (() -> ViewGroup?)? = null,
     private val isInlineImageViewer: (() -> Boolean)? = null,
+    private val onTimestampSeek: ((Long) -> Unit)? = null,
+    private val videoDurationSecProvider: (() -> Long)? = null,
 ) : FrameLayout(context), PanelContentView, AccountSession.MainAccountListener {
 
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -84,6 +86,7 @@ class CommentsPanel(
     private val adapter = CommentsAdapter()
     private val layoutManager = LinearLayoutManager(context)
     private var activeDetail: CommentDetailPanel? = null
+    private var lastPrefetchRange: IntRange = IntRange.EMPTY
 
     init {
         mainWrap.orientation = LinearLayout.VERTICAL
@@ -130,11 +133,22 @@ class CommentsPanel(
             layoutManager = this@CommentsPanel.layoutManager
             adapter = this@CommentsPanel.adapter
             itemAnimator = null
+            isVerticalScrollBarEnabled = false
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                    if (dy <= 0 || loading || !hasMore) return
-                    val last = this@CommentsPanel.layoutManager.findLastVisibleItemPosition()
-                    if (last >= activeHeaderCount + items.size - 3) loadPage(reset = false)
+                    if (dy == 0) return
+                    if (dy > 0) {
+                        val last = this@CommentsPanel.layoutManager.findLastVisibleItemPosition()
+                        if (last != RecyclerView.NO_POSITION) {
+                            if (!loading && hasMore && last >= activeHeaderCount + items.size - 3) loadPage(reset = false)
+                            prefetchCommentAvatars((last + 1)..(last + 6))
+                        }
+                    } else {
+                        val first = this@CommentsPanel.layoutManager.findFirstVisibleItemPosition()
+                        if (first != RecyclerView.NO_POSITION) {
+                            prefetchCommentAvatars((first - 4)..(first - 1))
+                        }
+                    }
                 }
             })
         }
@@ -225,6 +239,7 @@ class CommentsPanel(
         val currentGen = ++gen
 
         if (reset) {
+            lastPrefetchRange = IntRange.EMPTY
             items.clear()
             hasMore = false
             limited = false
@@ -366,10 +381,11 @@ class CommentsPanel(
                     embeddedInPanel = isInlineImageViewer?.invoke() ?: false,
                 )
             },
-        ).apply {
-            setInsideSurfaceCard(insideSurfaceCard)
-            setDarkGlassOverride(darkGlassOverride)
-        }
+            initialInsideSurfaceCard = insideSurfaceCard,
+            initialDarkGlassOverride = darkGlassOverride,
+            onTimestampSeek = onTimestampSeek,
+            videoDurationSecProvider = videoDurationSecProvider,
+        )
         if (onPushReplyPanel != null) {
             onPushReplyPanel.invoke(detail)
             return
@@ -389,6 +405,7 @@ class CommentsPanel(
     private fun closeReplyDetail() {
         val cur = activeDetail ?: return
         activeDetail = null
+        cur.onPanelDismissInputs()
         if (!BvTheme.reduceMotion && detailSlot.width > 0) {
             detailSlot.animate()
                 .translationX(detailSlot.width.toFloat())
@@ -491,12 +508,31 @@ class CommentsPanel(
         recycler.recycledViewPool.clear()
     }
 
+    private fun prefetchCommentAvatars(range: IntRange) {
+        if (range.isEmpty() || range == lastPrefetchRange) return
+        lastPrefetchRange = range
+        for (pos in range) {
+            val dataPos = pos - activeHeaderCount
+            if (dataPos in items.indices) {
+                val avatar = items[dataPos].avatar
+                if (avatar.isNotBlank()) {
+                    BvImageLoader.prefetchAvatar(context, avatar)
+                }
+            }
+        }
+    }
+
     override fun panelUniqueKey(): String = "comments:$oid:$replyType"
     override fun onPanelThemeChanged() = applyTheme()
-    override fun onPanelDismissInputs() = composerBar.dismissOverlays()
+    override fun onPanelDismissInputs() {
+        composerBar.dismissOverlays(clearEmptyReplyTarget = true)
+        activeDetail?.onPanelDismissInputs()
+    }
     override fun onPanelTeardown() {
         AccountSession.removeMainListener(this)
-        composerBar.dismissOverlays()
+        composerBar.dismissOverlays(clearEmptyReplyTarget = true)
+        activeDetail?.onPanelDismissInputs()
+        activeDetail?.onPanelTeardown()
         scope.cancel()
     }
 
@@ -762,6 +798,9 @@ class CommentsPanel(
                         }
                     }
                 },
+                videoDurationSec = videoDurationSecProvider?.invoke() ?: 0L,
+                onTimestampTap = onTimestampSeek,
+                metaScope = scope,
             )
         }
     }

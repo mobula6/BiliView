@@ -59,7 +59,7 @@ object BvLinkRouter {
                         if (parsedDetail != null && parsedDetail.bvid.isNotBlank()) {
                             handler.openVideo(emptyVideoCard(parsedDetail.bvid, parsedDetail.aid, parsedDetail.cid, parsedDetail.title, parsedDetail.coverUrl, parsedDetail.authorName, parsedDetail.authorMid))
                         } else {
-                            BvComponents.showToast(toastHost, "无法加载该视频")
+                            BvComponents.showToast(toastHost, "无法加载该视频", centered = true, showIcon = false)
                         }
                     }
                     return true
@@ -97,7 +97,7 @@ object BvLinkRouter {
                         if (item != null) {
                             handler.openDynamic(item)
                         } else {
-                            BvComponents.showToast(toastHost, "动态内容加载失败")
+                            BvComponents.showToast(toastHost, "动态内容加载失败", centered = true, showIcon = false)
                         }
                     }
                     return true
@@ -113,7 +113,7 @@ object BvLinkRouter {
                         if (item != null) {
                             handler.openDynamic(item)
                         } else {
-                            BvComponents.showToast(toastHost, "专栏内容加载失败")
+                            BvComponents.showToast(toastHost, "专栏内容加载失败", centered = true, showIcon = false)
                         }
                     }
                     return true
@@ -121,7 +121,7 @@ object BvLinkRouter {
             }
             "short_url" -> {
                 if (depth >= 4) {
-                    BvComponents.showToast(toastHost, "短链接重定向次数过多")
+                    BvComponents.showToast(toastHost, "短链接重定向次数过多", centered = true, showIcon = false)
                     return true
                 }
                 val shortUrl = obj.optString("url", "")
@@ -141,14 +141,14 @@ object BvLinkRouter {
                         if (!resolved.isNullOrBlank() && resolved != shortUrl) {
                             openRawTarget(context, toastHost, resolved, scope, handler, depth + 1)
                         } else {
-                            BvComponents.showToast(toastHost, "无法解析该短链接")
+                            BvComponents.showToast(toastHost, "无法解析该短链接", centered = true, showIcon = false)
                         }
                     }
                     return true
                 }
             }
             else -> {
-                BvComponents.showToast(toastHost, "暂不支持打开该链接")
+                BvComponents.showToast(toastHost, "暂不支持打开该链接", centered = true, showIcon = false)
                 return false
             }
         }

@@ -12,7 +12,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import androidx.core.view.OneShotPreDrawListener
 import com.dsh.bilinative.theme.BvBackgroundManager
@@ -63,7 +63,10 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
         strokeWidth = BvTheme.dpF(1f)
     }
 
+    private val springInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+
     var onStackChanged: ((depth: Int) -> Unit)? = null
+    var onTransitionProgress: ((Float) -> Unit)? = null
 
     init {
         applySurfaceAppearance()
@@ -112,6 +115,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
         view.visibility = VISIBLE
         view.translationX = 0f
         onStackChanged?.invoke(stack.size)
+        onTransitionProgress?.invoke(0f)
     }
 
     fun push(view: View, uniqueKey: String? = (view as? PanelContentView)?.panelUniqueKey(), animated: Boolean = true) {
@@ -132,10 +136,12 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
             currentTop?.view?.visibility = GONE
             view.alpha = 1f
             view.translationX = 0f
+            if (stack.size == 2) onTransitionProgress?.invoke(1f)
             return
         }
 
         val prev = currentTop.view
+        val emitDetailProgress = stack.size == 2
         animating = true
         val w = width.toFloat()
         view.alpha = 1f
@@ -148,8 +154,13 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
                 view.animate()
                     .translationX(0f)
                     .setDuration(BvTheme.Motion.PANEL_MS)
-                    .setInterpolator(DecelerateInterpolator(1.6f))
-                    .setUpdateListener { invalidate() }
+                    .setInterpolator(springInterpolator)
+                    .setUpdateListener {
+                        if (transparentBackground) invalidate()
+                        if (emitDetailProgress && w > 0f) {
+                            onTransitionProgress?.invoke((1f - view.translationX / w).coerceIn(0f, 1f))
+                        }
+                    }
                     .setListener(object : AnimatorListenerAdapter() {
                         override fun onAnimationEnd(animation: Animator) {
                             view.animate().setListener(null).setUpdateListener(null)
@@ -158,6 +169,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
                             }
                             prev.translationX = 0f
                             animating = false
+                            if (emitDetailProgress) onTransitionProgress?.invoke(1f)
                             invalidate()
                         }
 
@@ -165,6 +177,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
                             view.animate().setListener(null).setUpdateListener(null)
                             prev.translationX = 0f
                             animating = false
+                            onTransitionProgress?.invoke(if (stack.size > 1) 1f else 0f)
                             invalidate()
                         }
                     })
@@ -172,10 +185,11 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
                 prev.animate()
                     .translationX(-w * BvTheme.Motion.PARALLAX_RATIO)
                     .setDuration(BvTheme.Motion.PANEL_MS)
-                    .setInterpolator(DecelerateInterpolator(1.6f))
+                    .setInterpolator(springInterpolator)
                     .start()
             } else {
                 animating = false
+                if (emitDetailProgress) onTransitionProgress?.invoke(1f)
             }
         }
         OneShotPreDrawListener.add(view) { startSlide() }
@@ -195,6 +209,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
             v.translationX = 0f
             v.visibility = if (i == stack.lastIndex) VISIBLE else GONE
         }
+        onTransitionProgress?.invoke(if (stack.size > 1) 1f else 0f)
         invalidate()
     }
 
@@ -202,6 +217,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
         if (stack.size <= 1 || animating) return false
         val removed = stack.removeAt(stack.lastIndex)
         val top = removed.view
+        val emitDetailProgress = stack.size == 1
         (top as? PanelContentView)?.onPanelDismissInputs()
         val under = stack.lastOrNull()?.view
         under?.visibility = VISIBLE
@@ -211,6 +227,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
             (top as? PanelContentView)?.onPanelTeardown()
             under?.translationX = 0f
             onStackChanged?.invoke(stack.size)
+            if (emitDetailProgress) onTransitionProgress?.invoke(0f)
             invalidate()
             return true
         }
@@ -224,30 +241,41 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
         under?.animate()
             ?.translationX(0f)
             ?.setDuration(BvTheme.Motion.PANEL_MS)
-            ?.setInterpolator(DecelerateInterpolator(1.5f))
+            ?.setInterpolator(springInterpolator)
             ?.start()
+        var popFinished = false
+        fun finishPop() {
+            if (popFinished) return
+            popFinished = true
+            top.animate().setListener(null).setUpdateListener(null)
+            under?.animate()?.setListener(null)?.cancel()
+            if (poppingTopView === top) poppingTopView = null
+            removeView(top)
+            (top as? PanelContentView)?.onPanelTeardown()
+            under?.translationX = 0f
+            animating = false
+            onStackChanged?.invoke(stack.size)
+            if (emitDetailProgress) onTransitionProgress?.invoke(0f)
+            invalidate()
+        }
+
         top.animate()
             .translationX(w)
             .setDuration(BvTheme.Motion.PANEL_MS)
-            .setInterpolator(DecelerateInterpolator(1.5f))
-            .setUpdateListener { invalidate() }
+            .setInterpolator(springInterpolator)
+            .setUpdateListener {
+                invalidate()
+                if (emitDetailProgress && w > 0f) {
+                    onTransitionProgress?.invoke((1f - top.translationX / w).coerceIn(0f, 1f))
+                }
+            }
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
-                    top.animate().setListener(null).setUpdateListener(null)
-                    if (poppingTopView === top) poppingTopView = null
-                    removeView(top)
-                    (top as? PanelContentView)?.onPanelTeardown()
-                    under?.translationX = 0f
-                    animating = false
-                    onStackChanged?.invoke(stack.size)
-                    invalidate()
+                    finishPop()
                 }
 
                 override fun onAnimationCancel(animation: Animator) {
-                    top.animate().setListener(null).setUpdateListener(null)
-                    if (poppingTopView === top) poppingTopView = null
-                    animating = false
-                    invalidate()
+                    finishPop()
                 }
             })
             .start()
@@ -279,6 +307,7 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
             (e.view as? PanelContentView)?.onPanelTeardown()
         }
         onStackChanged?.invoke(0)
+        onTransitionProgress?.invoke(0f)
     }
 
     override fun onDetachedFromWindow() {
@@ -405,6 +434,9 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
                 if (width > 0) {
                     val progress = (dx / width.toFloat()).coerceIn(0f, 1f)
                     under.translationX = -width * BvTheme.Motion.PARALLAX_RATIO * (1f - progress)
+                    if (stack.size == 2) {
+                        onTransitionProgress?.invoke((1f - progress).coerceIn(0f, 1f))
+                    }
                 }
                 invalidate()
                 return true
@@ -423,17 +455,27 @@ class PanelNavigationHost(context: Context) : FrameLayout(context) {
                 if (shouldPop) {
                     pop(animated = true)
                 } else {
+                    val wPx = width.coerceAtLeast(1).toFloat()
+                    val emitSnap = stack.size == 2
                     top.animate()
                         .translationX(0f)
                         .setDuration(BvTheme.Motion.PANEL_MS)
-                        .setUpdateListener { invalidate() }
+                        .setInterpolator(springInterpolator)
+                        .setUpdateListener {
+                            if (transparentBackground) invalidate()
+                            if (emitSnap) {
+                                onTransitionProgress?.invoke((1f - top.translationX / wPx).coerceIn(0f, 1f))
+                            }
+                        }
                         .withEndAction {
                             top.animate().setUpdateListener(null)
+                            if (emitSnap) onTransitionProgress?.invoke(1f)
                             invalidate()
                         }
                         .start()
                     under.animate().translationX(-width * BvTheme.Motion.PARALLAX_RATIO)
                         .setDuration(BvTheme.Motion.PANEL_MS)
+                        .setInterpolator(springInterpolator)
                         .withEndAction {
                             if (stack.lastOrNull()?.view === top) {
                                 under.visibility = GONE

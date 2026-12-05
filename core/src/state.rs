@@ -834,12 +834,9 @@ fn playurl_params(bvid: &str, cid: i64, preferred_qn: i32, fnval: i32) -> Result
         ("qn", qn.to_string()),
         ("fnval", fnval.max(0).to_string()),
         ("fnver", "0".to_string()),
-        // Only a 4K probe asks the server to consider the fourk bucket. The
-        // regular quality list stays 1080P until the device proves it can
-        // decode a real AVC 4K track.
         // DASH clients ask for the fourk bucket so the returned accept_quality
-        // can expose a real 4K track; the selector still refuses 60 fps 4K.
-        ("fourk", if fnval == 16 { "1" } else { "0" }.to_string()),
+        // can expose real 4K/HDR tracks whenever bit 16 (DASH) is enabled.
+        ("fourk", if (fnval & 16) != 0 { "1" } else { "0" }.to_string()),
         ("voice_balance", "1".to_string()),
     ])
 }
@@ -912,7 +909,7 @@ pub fn playurl_url(bvid: &str, cid: i64, preferred_qn: i32) -> Result<String, St
 }
 
 pub fn dash_playurl_url(bvid: &str, cid: i64, preferred_qn: i32) -> Result<String, String> {
-    let params = playurl_params(bvid, cid, preferred_qn, 16)?;
+    let params = playurl_params(bvid, cid, preferred_qn, 4048)?;
     signed_path("/x/player/wbi/playurl", &params)
 }
 
@@ -1196,5 +1193,15 @@ mod tests {
         );
         assert!(online_total_url(0, 345, "").is_err());
         assert!(online_total_url(12, 0, "BV1xx").is_err());
+    }
+
+    #[test]
+    fn dash_playurl_params_enable_4048_and_fourk() {
+        let params = playurl_params("BV1xx411c7mD", 345, 116, 4048).unwrap();
+        assert!(params.iter().any(|(k, v)| *k == "fnval" && v == "4048"));
+        assert!(params.iter().any(|(k, v)| *k == "fourk" && v == "1"));
+        let durl_params = playurl_params("BV1xx411c7mD", 345, 80, 0).unwrap();
+        assert!(durl_params.iter().any(|(k, v)| *k == "fnval" && v == "0"));
+        assert!(durl_params.iter().any(|(k, v)| *k == "fourk" && v == "0"));
     }
 }

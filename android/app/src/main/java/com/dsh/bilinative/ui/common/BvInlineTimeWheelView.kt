@@ -1,7 +1,6 @@
 package com.dsh.bilinative.ui.common
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
@@ -36,6 +35,9 @@ class BvInlineTimeWheelView(context: Context) : FrameLayout(context) {
     }
 
     var onTimeChanged: ((hour: Int, minute: Int) -> Unit)? = null
+
+    val isUserScrolling: Boolean
+        get() = hourColumn.isInteracting || minuteColumn.isInteracting
 
     private val highlightBand = View(context)
     private val colonLabel = TextView(context)
@@ -135,7 +137,7 @@ class BvInlineTimeWheelView(context: Context) : FrameLayout(context) {
         val transparentSurface = ColorUtils.setAlphaComponent(surface, 0)
         topFade.background = GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(surface, Color.TRANSPARENT),
+            intArrayOf(surface, transparentSurface),
         )
         bottomFade.background = GradientDrawable(
             GradientDrawable.Orientation.BOTTOM_TOP,
@@ -156,6 +158,7 @@ class BvInlineTimeWheelView(context: Context) : FrameLayout(context) {
         private val snapHelper = LinearSnapHelper()
         private var currentIndex = 0
         private var draggingOrSettling = false
+        val isInteracting: Boolean get() = draggingOrSettling
 
         private val adapter = object : RecyclerView.Adapter<WheelHolder>() {
             override fun getItemCount(): Int = count

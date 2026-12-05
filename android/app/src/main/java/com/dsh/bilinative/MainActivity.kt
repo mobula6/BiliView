@@ -7,15 +7,19 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
@@ -46,12 +50,14 @@ import com.dsh.bilinative.theme.BvThemeScheduler
 import com.dsh.bilinative.ui.account.AccountManagerPage
 import com.dsh.bilinative.ui.audio.AudioDetailPage
 import com.dsh.bilinative.ui.common.BvComponents
+import com.dsh.bilinative.ui.common.BvImeVisibilityBridge
 import com.dsh.bilinative.ui.common.BvLinkRouter
 import com.dsh.bilinative.ui.common.BvOverlayBackBridge
 import com.dsh.bilinative.ui.common.NavigationHostView
 import com.dsh.bilinative.ui.common.PopInterceptable
 import com.dsh.bilinative.ui.detail.VideoDetailPage
 import com.dsh.bilinative.ui.feed.HomeFeedPage
+import com.dsh.bilinative.ui.personal.DockCustomizePage
 import com.dsh.bilinative.ui.personal.DynamicDetailPanel
 import com.dsh.bilinative.ui.personal.DynamicPage
 import com.dsh.bilinative.ui.personal.FavoritesPage
@@ -64,6 +70,8 @@ import com.dsh.bilinative.ui.player.HardwareCodecProbe
 import com.dsh.bilinative.ui.search.SearchPage
 import com.dsh.bilinative.ui.settings.DiagnosticsPage
 import com.dsh.bilinative.ui.settings.ThemeSchedulePage
+import com.dsh.bilinative.ui.shell.BvDockConfig
+import com.dsh.bilinative.ui.shell.DockCustomConfig
 import com.dsh.bilinative.ui.shell.DockView
 import com.dsh.bilinative.ui.shell.DockView.DockAlign
 import com.dsh.bilinative.ui.shell.DockView.DockEdge
@@ -86,12 +94,12 @@ class MainActivity :
     AccountSession.MainAccountListener,
     BvBackgroundManager.Listener,
     BvNetworkMonitor.Listener,
+    BvDockConfig.Listener,
     DockView.DragHostDelegate {
 
     companion object {
         private const val REQ_PICK_WALLPAPER = 4097
         private val SPRING_CRITICALLY_DAMPED = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
-        private val SECTION_ORDER = listOf("home", "popular", "dynamic", "search", "me")
     }
 
     /**
@@ -112,13 +120,13 @@ class MainActivity :
             if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                 forwardingHiddenTouch = false
                 if (dock.visibility == View.VISIBLE && dock.isEdgeHidden && !dock.isScrubbing) {
-                    val inwardPad = BvTheme.dp(24)
-                    val vPad = BvTheme.dp(8)
-                    hitRect.set(dock.left, dock.top - vPad, dock.right, dock.bottom + vPad)
-                    if (dock.resolvedEdge == DockEdge.RIGHT) {
-                        hitRect.left -= inwardPad
-                    } else {
-                        hitRect.right += inwardPad
+                    val inwardPad = BvTheme.dp(28)
+                    val edgePad = BvTheme.dp(8)
+                    when (dock.resolvedEdge) {
+                        DockEdge.RIGHT -> hitRect.set(dock.left - inwardPad, dock.top - edgePad, dock.right, dock.bottom + edgePad)
+                        DockEdge.LEFT -> hitRect.set(dock.left, dock.top - edgePad, dock.right + inwardPad, dock.bottom + edgePad)
+                        DockEdge.TOP -> hitRect.set(dock.left - edgePad, dock.top, dock.right + edgePad, dock.bottom + inwardPad)
+                        DockEdge.BOTTOM -> hitRect.set(dock.left - edgePad, dock.top - inwardPad, dock.right + edgePad, dock.bottom)
                     }
                     if (hitRect.contains(ev.x.roundToInt(), ev.y.roundToInt())) {
                         forwardingHiddenTouch = true
@@ -148,10 +156,119 @@ class MainActivity :
         }
     }
 
+    private inner class RootSectionFrameLayout(context: Context) : FrameLayout(context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var tracking = false
+        private var downX = 0f
+        private var downY = 0f
+        private var tracker: VelocityTracker? = null
+        private val leftDockRect = Rect()
+
+        private fun isInsideLeftDockHitZone(x: Float, y: Float): Boolean {
+            if (dockView.visibility != View.VISIBLE || dockView.resolvedEdge != DockEdge.LEFT) return false
+            val pad = if (dockView.isEdgeHidden) BvTheme.dp(28) else BvTheme.dp(8)
+            val vPad = BvTheme.dp(8)
+            leftDockRect.set(
+                dockView.left - vPad,
+                dockView.top - vPad,
+                dockView.right + pad,
+                dockView.bottom + vPad,
+            )
+            return leftDockRect.contains(x.roundToInt(), y.roundToInt())
+        }
+
+        private fun canTriggerRootSwipe(x: Float, y: Float): Boolean {
+            if (navHost.depth > 0 || draggingDock || quickScrubbingDock) return false
+            if (BvOverlayBackBridge.dismissHandler != null) return false
+            if (x > BvTheme.dpF(28f)) return false
+            if (isInsideLeftDockHitZone(x, y)) return false
+            if (activeSection == "search" && searchPage.canHandleEdgeSwipeBack()) return false
+            if (activeSection == "dynamic" && dynamicPage.hasPushedDetail()) return false
+            return true
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    tracking = false
+                    tracker?.recycle()
+                    tracker = if (canTriggerRootSwipe(ev.x, ev.y)) {
+                        VelocityTracker.obtain().also { it.addMovement(ev) }
+                    } else {
+                        null
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val vt = tracker ?: return false
+                    vt.addMovement(ev)
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (abs(dy) > slop && abs(dy) >= abs(dx)) {
+                        vt.recycle()
+                        tracker = null
+                        return false
+                    }
+                    if (dx > slop && dx > abs(dy) * 1.15f) {
+                        tracking = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.recycle()
+                    tracker = null
+                    tracking = false
+                }
+            }
+            return false
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!tracking) return super.onTouchEvent(event)
+            tracker?.addMovement(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.x - downX).coerceAtLeast(0f)
+                    translationX = (dx * 0.22f).coerceAtMost(BvTheme.dpF(42f))
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val vt = tracker
+                    vt?.computeCurrentVelocity(1000)
+                    val vx = vt?.xVelocity ?: 0f
+                    vt?.recycle()
+                    tracker = null
+                    tracking = false
+                    val dx = (event.x - downX).coerceAtLeast(0f)
+                    animate().cancel()
+                    if (BvTheme.reduceMotion) {
+                        translationX = 0f
+                    } else {
+                        animate()
+                            .translationX(0f)
+                            .setDuration(180L)
+                            .setInterpolator(DecelerateInterpolator())
+                            .start()
+                    }
+                    if (event.actionMasked == MotionEvent.ACTION_UP &&
+                        (dx > BvTheme.dpF(56f) || vx > 600f)
+                    ) {
+                        onBackPressed()
+                    }
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
     private lateinit var rootLayout: FrameLayout
     private lateinit var contentBackdropRoot: FrameLayout
     private lateinit var backgroundImage: ImageView
-    private lateinit var sectionHost: FrameLayout
+    private lateinit var sectionHost: RootSectionFrameLayout
     private lateinit var dockOverlayLayer: DockOverlayFrameLayout
     private lateinit var offlineBanner: TextView
     private lateinit var dockView: DockView
@@ -199,6 +316,7 @@ class MainActivity :
     private lateinit var mePage: MePage
 
     private var activeSection = "home"
+    private var lastBackExitPromptMs = 0L
     private var hasShownInitialSection = false
     private var pageTransitionToken = 0
     private var topInsetPx = 0
@@ -219,6 +337,7 @@ class MainActivity :
     }
     private var openingVideo = false
     private var wasOffline = false
+    private var lastBackgroundedAtMs = 0L
 
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -257,6 +376,7 @@ class MainActivity :
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+        requestMaxRefreshRateMode()
 
         rootLayout = FrameLayout(this)
         applyImmersiveStatusBar()
@@ -272,7 +392,7 @@ class MainActivity :
         }
         contentBackdropRoot.addView(backgroundImage, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        sectionHost = FrameLayout(this)
+        sectionHost = RootSectionFrameLayout(this)
         contentBackdropRoot.addView(sectionHost, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         homePage = HomeFeedPage(this, BiliCore.FEED_RECOMMEND, sharedCardPool) { openVideo(it) }
@@ -312,6 +432,12 @@ class MainActivity :
         sectionViews["search"] = searchPage
         sectionViews["me"] = mePage
 
+        BvDockConfig.init(this)
+        val initialVisible = BvDockConfig.visibleNavIds()
+        if (activeSection !in initialVisible) {
+            activeSection = initialVisible.firstOrNull() ?: "me"
+        }
+
         for ((id, view) in sectionViews) {
             view.visibility = if (id == activeSection) View.VISIBLE else View.GONE
             sectionHost.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -333,6 +459,7 @@ class MainActivity :
             },
         ).apply {
             dragDelegate = this@MainActivity
+            setSelectedSection(activeSection)
         }
         dockOverlayLayer.addView(dockView)
 
@@ -396,6 +523,7 @@ class MainActivity :
         AccountSession.addMainListener(this)
         BvBackgroundManager.addListener(this)
         BvNetworkMonitor.addListener(this)
+        BvDockConfig.addListener(this)
         applyTheme()
         applyResponsiveMetrics(animated = false)
 
@@ -408,6 +536,9 @@ class MainActivity :
         selectSection(activeSection, animated = false)
     }
 
+    private fun homeDesktopSection(): String =
+        if (BvDockConfig.isVisible("home")) "home" else (BvDockConfig.visibleNavIds().firstOrNull() ?: "me")
+
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         if (BvOverlayBackBridge.dismissHandler?.invoke() == true) return
@@ -417,8 +548,22 @@ class MainActivity :
             if (navHost.pop(animated = true)) return
         } else if (activeSection == "dynamic" && dynamicPage.onBackPressed()) {
             return
+        } else if (activeSection == "search" && searchPage.onHostBackPressed()) {
+            return
         }
-        super.onBackPressed()
+        val homeSec = homeDesktopSection()
+        if (activeSection != homeSec) {
+            dockView.setSelectedSection(homeSec)
+            selectSection(homeSec, animated = true)
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        if (now - lastBackExitPromptMs <= 2000L) {
+            finish()
+        } else {
+            lastBackExitPromptMs = now
+            BvComponents.showToast(rootLayout, "再滑一次退出应用", centered = true, showIcon = false)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -486,8 +631,9 @@ class MainActivity :
             }
         } else {
             val token = ++pageTransitionToken
-            val oldIdx = SECTION_ORDER.indexOf(oldSection).let { if (it < 0) 0 else it }
-            val newIdx = SECTION_ORDER.indexOf(section).let { if (it < 0) 0 else it }
+            val order = BvDockConfig.current().orderedIds
+            val oldIdx = order.indexOf(oldSection).let { if (it < 0) 0 else it }
+            val newIdx = order.indexOf(section).let { if (it < 0) 0 else it }
             val dir = if (newIdx >= oldIdx) 1f else -1f
             val horiz = dockView.effectiveResolvedHorizontal()
 
@@ -593,7 +739,7 @@ class MainActivity :
     private fun openVideo(card: VideoCardItem) {
         if (openingVideo) return
         openingVideo = true
-        navHost.popAllImmediate()
+        navHost.removeAllMatching { it is VideoDetailPage }
         val page = VideoDetailPage(
             context = this,
             initialCard = card,
@@ -726,6 +872,51 @@ class MainActivity :
     override fun onStart() {
         super.onStart()
         BvPlaybackService.stop(this)
+        if (lastBackgroundedAtMs > 0L) {
+            val elapsedMs = SystemClock.elapsedRealtime() - lastBackgroundedAtMs
+            lastBackgroundedAtMs = 0L
+            if (activeSection == "home" && navHost.depth == 0) {
+                homePage.refreshIfStaleFromBackground(elapsedMs)
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 9102) {
+            val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                BvThemeScheduler.requestLocationRefresh()
+                BvComponents.showToast(rootLayout, "已授予粗略位置，正在更新日出日落时间")
+            } else {
+                BvComponents.showToast(rootLayout, "未授予位置权限，将继续按时区估算")
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestMaxRefreshRateMode() {
+        try {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display ?: windowManager.defaultDisplay
+            } else {
+                windowManager.defaultDisplay
+            } ?: return
+            val curMode = disp.mode ?: return
+            val best = disp.supportedModes
+                .filter { it.physicalWidth == curMode.physicalWidth && it.physicalHeight == curMode.physicalHeight }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+            window.attributes = window.attributes.apply {
+                preferredDisplayModeId = best.modeId
+                preferredRefreshRate = best.refreshRate
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -760,6 +951,7 @@ class MainActivity :
 
     override fun onStop() {
         super.onStop()
+        lastBackgroundedAtMs = SystemClock.elapsedRealtime()
         val topDetail = navHost.topView() as? VideoDetailPage
         if (topDetail != null && topDetail.isPlayingForBackground()) {
             if (BvPlaybackService.effectiveBackgroundPlayEnabled()) {
@@ -832,7 +1024,7 @@ class MainActivity :
                     DockAlign.CENTER -> Gravity.CENTER_HORIZONTAL
                 }
                 lp.gravity = Gravity.TOP or hGrav
-                lp.topMargin = max(BvTheme.dp(12), topInsetPx + BvTheme.dp(8))
+                lp.topMargin = if (edgeHidden) marginPx else max(BvTheme.dp(12), topInsetPx + BvTheme.dp(8))
                 if (resolvedAlign == DockAlign.START) lp.marginStart = leftInsetPx + BvTheme.dp(16)
                 if (resolvedAlign == DockAlign.END) lp.marginEnd = rightInsetPx + BvTheme.dp(16)
             }
@@ -843,7 +1035,7 @@ class MainActivity :
                     DockAlign.CENTER -> Gravity.CENTER_HORIZONTAL
                 }
                 lp.gravity = Gravity.BOTTOM or hGrav
-                lp.bottomMargin = max(BvTheme.dp(12), bottomInsetPx + BvTheme.dp(10))
+                lp.bottomMargin = if (edgeHidden) marginPx else max(BvTheme.dp(12), bottomInsetPx + BvTheme.dp(10))
                 if (resolvedAlign == DockAlign.START) lp.marginStart = leftInsetPx + BvTheme.dp(16)
                 if (resolvedAlign == DockAlign.END) lp.marginEnd = rightInsetPx + BvTheme.dp(16)
             }
@@ -999,7 +1191,8 @@ class MainActivity :
             val resolvedEdge = DockEdge.fromCode(m.optInt("position", dockView.dockEdge.code))
             val resolvedAlign = DockAlign.fromCode(m.optInt("alignment", dockView.dockAlign.code))
             val resolvedHoriz = m.optBoolean("horizontal", resolvedEdge.isHorizontal)
-            dockView.applyResolvedPlacement(resolvedEdge, resolvedAlign, resolvedHoriz, widthDp)
+            val resolvedCornerDp = m.optDouble("corner_radius_dp", BvTheme.Radius.DOCK.toDouble()).toFloat()
+            dockView.applyResolvedPlacement(resolvedEdge, resolvedAlign, resolvedHoriz, widthDp, heightDp, resolvedCornerDp)
             val targetLp = computeSlotLayoutParams(
                 edge = dockView.dockEdge,
                 align = resolvedAlign,
@@ -1014,9 +1207,17 @@ class MainActivity :
 
         // Full-bleed floating overlay matching iOS 0.9.20+: cards fill full width behind frosted glass Dock
         val activeEdge = dockView.resolvedEdge
-        val topReserve = topInsetPx + if (activeEdge == DockEdge.TOP) BvTheme.dp(68) else BvTheme.dp(14)
-        val bottomReserve = bottomInsetPx + if (activeEdge == DockEdge.BOTTOM) BvTheme.dp(74) else BvTheme.dp(16)
-        val railVisibleWidth = if (dockView.isEdgeHidden) BvTheme.dp(24) else BvTheme.dp(if (dockView.isExpanded) 136 else 78)
+        val topReserve = topInsetPx + if (activeEdge == DockEdge.TOP) {
+            if (dockView.isEdgeHidden) BvTheme.dp(20) else BvTheme.dp(68)
+        } else {
+            BvTheme.dp(14)
+        }
+        val bottomReserve = bottomInsetPx + if (activeEdge == DockEdge.BOTTOM) {
+            if (dockView.isEdgeHidden) BvTheme.dp(20) else BvTheme.dp(74)
+        } else {
+            BvTheme.dp(16)
+        }
+        val railVisibleWidth = if (dockView.isEdgeHidden) BvTheme.dp(18) else BvTheme.dp(if (dockView.isExpanded) 136 else 78)
         val leftDockReserve = if (activeEdge == DockEdge.LEFT) railVisibleWidth else 0
         val rightDockReserve = if (activeEdge == DockEdge.RIGHT) railVisibleWidth else 0
 
@@ -1064,6 +1265,7 @@ class MainActivity :
             is ThemeSchedulePage -> topPage.applyInsets(topInsetPx, bottomInsetPx)
             is DiagnosticsPage -> topPage.applyInsets(topInsetPx, bottomInsetPx)
             is SettingsPage -> topPage.applyInsets(topInsetPx, bottomInsetPx)
+            is DockCustomizePage -> topPage.applyInsets(topInsetPx, bottomInsetPx)
             is AudioDetailPage -> topPage.applyInsets(topInsetPx, bottomInsetPx)
             is SearchPage -> topPage.updateGridWidth(widthDp, bottomInsetPx, topInsetPx)
         }
@@ -1084,12 +1286,13 @@ class MainActivity :
         val r = dockView.right.coerceAtMost(rootLayout.width)
         val t = dockView.top.coerceAtLeast(0)
         val b = dockView.bottom.coerceAtMost(rootLayout.height)
-        val inwardPad = BvTheme.dp(24)
-        val vPad = BvTheme.dp(8)
-        val rect = if (dockView.resolvedEdge == DockEdge.RIGHT) {
-            Rect((l - inwardPad).coerceAtLeast(0), (t - vPad).coerceAtLeast(0), r, (b + vPad).coerceAtMost(rootLayout.height))
-        } else {
-            Rect(l, (t - vPad).coerceAtLeast(0), (r + inwardPad).coerceAtMost(rootLayout.width), (b + vPad).coerceAtMost(rootLayout.height))
+        val inwardPad = BvTheme.dp(28)
+        val edgePad = BvTheme.dp(8)
+        val rect = when (dockView.resolvedEdge) {
+            DockEdge.RIGHT -> Rect((l - inwardPad).coerceAtLeast(0), (t - edgePad).coerceAtLeast(0), r, (b + edgePad).coerceAtMost(rootLayout.height))
+            DockEdge.LEFT -> Rect(l, (t - edgePad).coerceAtLeast(0), (r + inwardPad).coerceAtMost(rootLayout.width), (b + edgePad).coerceAtMost(rootLayout.height))
+            DockEdge.TOP -> Rect((l - edgePad).coerceAtLeast(0), t, (r + edgePad).coerceAtMost(rootLayout.width), (b + inwardPad).coerceAtMost(rootLayout.height))
+            DockEdge.BOTTOM -> Rect((l - edgePad).coerceAtLeast(0), (t - inwardPad).coerceAtLeast(0), (r + edgePad).coerceAtMost(rootLayout.width), b)
         }
         ViewCompat.setSystemGestureExclusionRects(rootLayout, listOf(rect))
     }
@@ -1288,7 +1491,11 @@ class MainActivity :
             val startW = dockView.width.coerceAtLeast(1)
             val startH = dockView.height.coerceAtLeast(1)
 
-            dockView.morphForDragOrientation(nextEdge, resources.configuration.screenWidthDp)
+            dockView.morphForDragOrientation(
+                nextEdge,
+                resources.configuration.screenWidthDp,
+                resources.configuration.screenHeightDp,
+            )
             dockMorphAnimator?.cancel()
             if (BvTheme.reduceMotion) {
                 dockDragAnchorCenterX = clampedX
@@ -1400,6 +1607,7 @@ class MainActivity :
                 dragOriginAlign,
                 dragOriginEdge.isHorizontal,
                 resources.configuration.screenWidthDp,
+                resources.configuration.screenHeightDp,
             )
         }
         applyResponsiveMetrics(animated = true, durationMs = 260L)
@@ -1423,10 +1631,11 @@ class MainActivity :
             resolveRectForLayoutParams(targetLp, containerW, containerH)
         }
 
+        val snapNarrowPhoneBar = edge.isHorizontal && !dockView.isCapsuleMode && resources.configuration.screenWidthDp < 500
         val borderColor = ColorUtils.setAlphaComponent(BvTheme.color(ColorRole.Accent), (255f * 0.65f).roundToInt())
         val previewBg = (dockSnapPreviewBg ?: GradientDrawable().also { dockSnapPreviewBg = it }).apply {
             setColor(BvTheme.color(ColorRole.AccentSoft))
-            cornerRadius = BvTheme.dpF(BvTheme.Radius.DOCK)
+            cornerRadius = BvTheme.dpF(if (snapNarrowPhoneBar) 24f else BvTheme.Radius.DOCK)
             setStroke(BvTheme.dpF(1.5f).roundToInt().coerceAtLeast(1), borderColor)
         }
 
@@ -1502,7 +1711,7 @@ class MainActivity :
         updateSystemGestureExclusion()
         val wDp = resources.configuration.screenWidthDp
         val hDp = resources.configuration.screenHeightDp
-        val scrubEdge = if (dock.resolvedEdge == DockEdge.RIGHT) DockEdge.RIGHT else DockEdge.LEFT
+        val scrubEdge = dock.resolvedEdge
         val targetLp = computeSlotLayoutParams(
             edge = scrubEdge,
             align = dock.dockAlign,
@@ -1521,22 +1730,39 @@ class MainActivity :
         dock.captureOverscanEnvelopeSync(targetRect)
         dock.setAnimationFreeze(true)
 
-        // Lock vertical geometry immediately from frame 0 so icon Y positions never drift during scrub,
-        // and slide horizontally via pure GPU translationX (zero per-frame relayout, lower CPU/battery).
+        // Lock perpendicular axis geometry from frame 0 so icon positions never drift during scrub,
+        // and slide smoothly via pure GPU translationX/translationY.
         dockView.layoutParams = targetLp
-        dockView.translationY = 0f
-        if (BvTheme.reduceMotion) {
+        if (scrubEdge.isHorizontal) {
             dockView.translationX = 0f
+            if (BvTheme.reduceMotion) {
+                dockView.translationY = 0f
+            } else {
+                val slidePx = (targetRect.height() + BvTheme.dp(12)).toFloat() *
+                    if (scrubEdge == DockEdge.BOTTOM) 1f else -1f
+                dockView.translationY = slidePx
+                dockView.animate()
+                    .translationY(0f)
+                    .setDuration(200L)
+                    .setInterpolator(SPRING_CRITICALLY_DAMPED)
+                    .setUpdateListener { dockView.invalidate() }
+                    .start()
+            }
         } else {
-            val slidePx = (targetRect.width() + BvTheme.dp(12)).toFloat() *
-                if (scrubEdge == DockEdge.RIGHT) 1f else -1f
-            dockView.translationX = slidePx
-            dockView.animate()
-                .translationX(0f)
-                .setDuration(200L)
-                .setInterpolator(SPRING_CRITICALLY_DAMPED)
-                .setUpdateListener { dockView.invalidate() }
-                .start()
+            dockView.translationY = 0f
+            if (BvTheme.reduceMotion) {
+                dockView.translationX = 0f
+            } else {
+                val slidePx = (targetRect.width() + BvTheme.dp(12)).toFloat() *
+                    if (scrubEdge == DockEdge.RIGHT) 1f else -1f
+                dockView.translationX = slidePx
+                dockView.animate()
+                    .translationX(0f)
+                    .setDuration(200L)
+                    .setInterpolator(SPRING_CRITICALLY_DAMPED)
+                    .setUpdateListener { dockView.invalidate() }
+                    .start()
+            }
         }
     }
 
@@ -1545,6 +1771,16 @@ class MainActivity :
         dockView.animate().setListener(null).setUpdateListener(null).cancel()
         applyResponsiveMetrics(animated = true, durationMs = 300L)
         updateSystemGestureExclusion()
+    }
+
+    override fun onDockConfigChanged(config: DockCustomConfig) {
+        val visible = BvDockConfig.visibleNavIds()
+        if (activeSection !in visible) {
+            val fallback = visible.firstOrNull() ?: "me"
+            selectSection(fallback, animated = false)
+            dockView.setSelectedSection(fallback)
+        }
+        applyResponsiveMetrics(animated = true)
     }
 
     override fun onMainAccountChanged(snapshot: AccountsSnapshot) {
@@ -1568,12 +1804,13 @@ class MainActivity :
             }
         }
         if (navHost.depth == 0) {
+            val visible = BvDockConfig.visibleNavIds()
             val targetSection = when (keyCode) {
-                KeyEvent.KEYCODE_1 -> "home"
-                KeyEvent.KEYCODE_2 -> "popular"
-                KeyEvent.KEYCODE_3 -> "dynamic"
-                KeyEvent.KEYCODE_4 -> "search"
-                KeyEvent.KEYCODE_5 -> "me"
+                KeyEvent.KEYCODE_1 -> visible.getOrNull(0)
+                KeyEvent.KEYCODE_2 -> visible.getOrNull(1)
+                KeyEvent.KEYCODE_3 -> visible.getOrNull(2)
+                KeyEvent.KEYCODE_4 -> visible.getOrNull(3)
+                KeyEvent.KEYCODE_5 -> visible.getOrNull(4)
                 else -> null
             }
             if (targetSection != null) {
@@ -1633,6 +1870,7 @@ class MainActivity :
 
     private fun applyImeBottomPadding(imeBottom: Int) {
         val clamped = imeBottom.coerceAtLeast(0)
+        BvImeVisibilityBridge.notifyChanged(clamped > BvTheme.dp(80))
         if (clamped == currentImeBottomPx) return
         currentImeBottomPx = clamped
         rootLayout.setPadding(0, 0, 0, clamped)
@@ -1652,6 +1890,7 @@ class MainActivity :
         AccountSession.removeMainListener(this)
         BvBackgroundManager.removeListener(this)
         BvNetworkMonitor.removeListener(this)
+        BvDockConfig.removeListener(this)
         mainScope.cancel()
         navHost.popAllImmediate()
         super.onDestroy()

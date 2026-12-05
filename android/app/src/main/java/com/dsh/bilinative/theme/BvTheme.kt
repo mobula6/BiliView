@@ -105,6 +105,8 @@ object BvTheme {
         DockDivider,
         PlayerSpeedHudBg,
         PlayerSeekScrim,
+        CommentDetailBand,
+        CollapsedPlayBarDark,
     }
 
     enum class TextRole(val sp: Float, val lineHeightDp: Float, val weight: Int) {
@@ -151,10 +153,13 @@ object BvTheme {
 
     object Radius {
         const val CONTROL = 8f
+        const val INNER_CONTROL = 7f
+        const val SEGMENT_TRACK = 10f
         const val BADGE = 6f
         const val COVER = 10f
-        const val SURFACE = 12f
+        const val SURFACE = 16f
         const val PANEL = 16f
+        const val DOCK_INNER = 20f
         const val DOCK = 25f
         const val MICRO = 4f
         const val CHIP = 3f
@@ -562,6 +567,8 @@ object BvTheme {
                 ColorRole.DockDivider -> rgba(0xFFFFFF, 0.09f)
                 ColorRole.PlayerSpeedHudBg -> rgba(0x14161F, 0.38f)
                 ColorRole.PlayerSeekScrim -> rgba(0x000000, 0.26f)
+                ColorRole.CommentDetailBand -> argb(0xFF000000)
+                ColorRole.CollapsedPlayBarDark -> argb(0xFF1F1F24)
             }
         }
         return when (role) {
@@ -637,6 +644,8 @@ object BvTheme {
             ColorRole.DockDivider -> rgba(0x2B2D4B, 0.08f)
             ColorRole.PlayerSpeedHudBg -> rgba(0x14161F, 0.38f)
             ColorRole.PlayerSeekScrim -> rgba(0x000000, 0.26f)
+            ColorRole.CommentDetailBand -> argb(0xFFF1F2F3)
+            ColorRole.CollapsedPlayBarDark -> argb(0xFFFB7299)
         }
     }
 }

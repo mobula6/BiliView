@@ -14,6 +14,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -69,6 +70,7 @@ class PersonalVideoRow(context: Context) : FrameLayout(context) {
         val action = longPressAction ?: return@Runnable
         longPressTriggered = true
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        playLongPressPulse()
         action()
     }
 
@@ -214,6 +216,19 @@ class PersonalVideoRow(context: Context) : FrameLayout(context) {
         applyTheme()
     }
 
+    private fun playLongPressPulse() {
+        if (BvTheme.reduceMotion || !isAttachedToWindow) return
+        cardWrapper.animate().cancel()
+        cardWrapper.scaleX = 0.965f
+        cardWrapper.scaleY = 0.965f
+        cardWrapper.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(BvTheme.Motion.RELEASE_MS)
+            .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+            .start()
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -269,7 +284,7 @@ class PersonalVideoRow(context: Context) : FrameLayout(context) {
 
         if (video.coverUrl != lastCoverUrl) {
             lastCoverUrl = video.coverUrl
-            BvImageLoader.loadCover(coverView, video.coverUrl, BvTheme.dp(145), BvTheme.dp(82), BvTheme.dpF(BvTheme.Radius.COVER))
+            BvImageLoader.loadCover(coverView, video.coverUrl, BvTheme.dp(145), BvTheme.dp(82), 0f)
         }
         durationBadge.text = video.durationText
         durationBadge.visibility = if (video.durationText.isNotEmpty()) View.VISIBLE else View.GONE
@@ -324,22 +339,71 @@ class PersonalVideoRow(context: Context) : FrameLayout(context) {
             removeHit.setOnClickListener(null)
         }
 
-        checkCircle.visibility = if (editing) View.VISIBLE else View.GONE
-        updateSelectionVisuals()
+        setEditingSelection(editing = editing, selected = selected, animated = false)
         cardWrapper.setOnClickListener { onRowClick() }
     }
 
-    fun setEditingSelection(editing: Boolean, selected: Boolean) {
-        if (isEditing == editing && isItemSelected == selected) return
+    fun setEditingSelection(editing: Boolean, selected: Boolean, animated: Boolean = true) {
+        val editingChanged = isEditing != editing
+        val selectedChanged = isItemSelected != selected
         isEditing = editing
         isItemSelected = selected
-        checkCircle.visibility = if (editing) View.VISIBLE else View.GONE
         if (editing) {
             primaryBtn.visibility = View.GONE
             removeHit.visibility = View.GONE
             trailingView.visibility = View.GONE
         }
         updateSelectionVisuals()
+        val spring = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        if (!animated || BvTheme.reduceMotion || !isAttachedToWindow || (!editingChanged && !selectedChanged)) {
+            checkCircle.animate().cancel()
+            selectionRingOverlay.animate().cancel()
+            checkCircle.visibility = if (editing) View.VISIBLE else View.GONE
+            checkCircle.alpha = if (editing) 1f else 0f
+            checkCircle.scaleX = 1f
+            checkCircle.scaleY = 1f
+            checkIcon.scaleX = 1f
+            checkIcon.scaleY = 1f
+            selectionRingOverlay.visibility = if (editing && selected) View.VISIBLE else View.GONE
+            selectionRingOverlay.alpha = if (editing && selected) 1f else 0f
+            return
+        }
+        if (editing) {
+            if (checkCircle.visibility != View.VISIBLE) {
+                checkCircle.visibility = View.VISIBLE
+                checkCircle.alpha = 0f
+                checkCircle.scaleX = 0.72f
+                checkCircle.scaleY = 0.72f
+            }
+            checkCircle.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(BvTheme.Motion.RELEASE_MS).setInterpolator(spring).start()
+            if (selected) {
+                if (selectedChanged) {
+                    checkIcon.scaleX = 0.6f
+                    checkIcon.scaleY = 0.6f
+                    checkIcon.animate().scaleX(1f).scaleY(1f).setDuration(BvTheme.Motion.RELEASE_MS).setInterpolator(spring).start()
+                }
+                if (selectionRingOverlay.visibility != View.VISIBLE) {
+                    selectionRingOverlay.visibility = View.VISIBLE
+                    selectionRingOverlay.alpha = 0f
+                }
+                selectionRingOverlay.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+            } else if (selectionRingOverlay.visibility == View.VISIBLE) {
+                selectionRingOverlay.animate().alpha(0f).setDuration(BvTheme.Motion.PRESS_MS).withEndAction {
+                    if (!isEditing || !isItemSelected) selectionRingOverlay.visibility = View.GONE
+                }.start()
+            }
+        } else {
+            if (checkCircle.visibility == View.VISIBLE) {
+                checkCircle.animate().alpha(0f).scaleX(0.75f).scaleY(0.75f).setDuration(BvTheme.Motion.PRESS_MS).withEndAction {
+                    if (!isEditing) checkCircle.visibility = View.GONE
+                }.start()
+            }
+            if (selectionRingOverlay.visibility == View.VISIBLE) {
+                selectionRingOverlay.animate().alpha(0f).setDuration(BvTheme.Motion.PRESS_MS).withEndAction {
+                    if (!isEditing || !isItemSelected) selectionRingOverlay.visibility = View.GONE
+                }.start()
+            }
+        }
     }
 
     fun applyTheme() {
@@ -362,7 +426,7 @@ class PersonalVideoRow(context: Context) : FrameLayout(context) {
         }
         BvTheme.applyText(progressLabel, TextRole.Micro, ColorRole.AccentText, monospacedDigits = true)
         completedBadge.background = GradientDrawable().apply {
-            cornerRadius = BvTheme.dpF(9f)
+            cornerRadius = BvTheme.dpF(BvTheme.Radius.BADGE)
             setColor(BvTheme.color(ColorRole.AccentSoft))
         }
         BvTheme.applyText(completedBadge, TextRole.Badge, ColorRole.AccentText)

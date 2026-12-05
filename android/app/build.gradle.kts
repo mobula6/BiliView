@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
 }
 
-val biliVersion: String = (project.findProperty("BILI_VERSION") as String?) ?: "1.1.0"
+val biliVersion: String = (project.findProperty("BILI_VERSION") as String?) ?: "1.1.1"
 val biliAutomation: Boolean = ((project.findProperty("BILI_AUTOMATION") as String?) ?: "1") == "1"
 val biliAbis: List<String> = ((project.findProperty("BILI_ABIS") as String?) ?: "arm64-v8a,armeabi-v7a")
     .split(',')
@@ -18,7 +18,7 @@ android {
         applicationId = "com.dsh.bilinative"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
+        versionCode = 3
         versionName = biliVersion
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

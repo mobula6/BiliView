@@ -75,7 +75,7 @@ object BvDialog {
 
             if (message.isNotBlank()) {
                 val msgScroll = ScrollView(context).apply {
-                    isVerticalScrollBarEnabled = true
+                    isVerticalScrollBarEnabled = false
                 }
                 val msgView = TextView(context).apply {
                     text = message
@@ -168,7 +168,7 @@ object BvDialog {
 
             if (message.isNotBlank()) {
                 val msgScroll = ScrollView(context).apply {
-                    isVerticalScrollBarEnabled = true
+                    isVerticalScrollBarEnabled = false
                 }
                 val msgView = TextView(context).apply {
                     text = message
@@ -421,7 +421,7 @@ object BvDialog {
             gravity = Gravity.CENTER
             maxLines = 1
             BvTheme.applyText(this, TextRole.Button, textRole, darkOverride = darkOverride)
-            background = BvComponents.roundedBg(bgRole, 11f, darkOverride = darkOverride)
+            background = BvComponents.roundedBg(bgRole, BvTheme.Radius.CONTROL, darkOverride = darkOverride)
             BvComponents.applyPressFeedback(this)
             setOnClickListener { onClick() }
         }
@@ -442,7 +442,7 @@ object BvDialog {
         }
         val card = FrameLayout(context).apply {
             background = GradientDrawable().apply {
-                cornerRadius = BvTheme.dpF(18f)
+                cornerRadius = BvTheme.dpF(BvTheme.Radius.PANEL)
                 setColor(BvTheme.color(ColorRole.BackgroundElevated, dark = BvTheme.isDark || darkOverride))
                 setStroke(1, BvTheme.color(ColorRole.CardBorder, dark = BvTheme.isDark || darkOverride))
             }

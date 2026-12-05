@@ -6,11 +6,13 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Handler
 import android.os.SystemClock
 import android.view.SurfaceView
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -21,9 +23,14 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import com.dsh.bilinative.core.AccountSession
 import com.dsh.bilinative.core.BiliCore
 import com.dsh.bilinative.core.BiliModels
@@ -39,6 +46,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
 
@@ -57,6 +65,7 @@ class BvPlayerController(
         fun onRenderedFirstFrame()
         fun onPlaybackError(message: String)
         fun onDanmakuReset(cid: Long, aid: Long)
+        fun onDanmakuSeek(targetMs: Long) {}
         fun onResumeAvailable(resumeSec: Long)
     }
 
@@ -86,8 +95,10 @@ class BvPlayerController(
     private var pendingPlayWhenReady: Boolean = true
     private var temporaryFastRateActive: Boolean = false
     private var persistedSpeed: Float = prefs.getFloat("BNPlaybackSpeed", 1.0f).coerceIn(0.5f, 2.0f)
-    private var preferredQn: Int = prefs.getInt("BNPreferredQuality", 80)
+    private var preferredQn: Int = resolvePreferredQn()
+    private var activeVideoDecoderName: String = ""
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var initialLoading = false
     private var released = false
     private var loadGen = 0
     private var lastHeartbeatUptimeMs = 0L
@@ -106,15 +117,49 @@ class BvPlayerController(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (BvTheme.isLowRamDevice) 1500 else 2000,
-                if (BvTheme.isLowRamDevice) 12000 else 20000,
-                1000,
-                1500,
+                if (BvTheme.isLowRamDevice) 8_000 else 20_000,
+                if (BvTheme.isLowRamDevice) 25_000 else 60_000,
+                1_200,
+                2_000,
             )
             .build()
 
-        val renderersFactory = DefaultRenderersFactory(appContext)
+        val renderersFactory = object : DefaultRenderersFactory(appContext) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>,
+            ) {
+                val builder = MediaCodecVideoRenderer.Builder(context)
+                    .setCodecAdapterFactory(getCodecAdapterFactory())
+                    .setMediaCodecSelector(mediaCodecSelector)
+                    .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                    .setEnableDecoderFallback(enableDecoderFallback)
+                    .setEventHandler(eventHandler)
+                    .setEventListener(eventListener)
+                    .setMaxDroppedFramesToNotify(50)
+                val videoRenderer = object : MediaCodecVideoRenderer(builder) {
+                    override fun getCodecOperatingRateV23(
+                        targetPlaybackSpeed: Float,
+                        format: Format,
+                        streamFormats: Array<Format>,
+                    ): Float {
+                        val base = super.getCodecOperatingRateV23(targetPlaybackSpeed, format, streamFormats)
+                        val floor = if (format.width >= 1280 || format.height >= 720) 120f else 60f
+                        return if (base <= 0f) floor else maxOf(base, floor).coerceAtMost(240f)
+                    }
+                }
+                out.add(videoRenderer)
+            }
+        }
+            .forceEnableMediaCodecAsynchronousQueueing()
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+            .setEnableDecoderFallback(true)
 
         exoPlayer = ExoPlayer.Builder(appContext, renderersFactory)
             .setLoadControl(loadControl)
@@ -127,6 +172,29 @@ class BvPlayerController(
             )
             .setHandleAudioBecomingNoisy(true)
             .build()
+        exoPlayer.videoChangeFrameRateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+        exoPlayer.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                if (released) return
+                activeVideoDecoderName = decoderName
+                BvLogManager.i("video_decoder name=$decoderName bvid=$currentBvid qn=${currentSnapshot?.quality ?: preferredQn}")
+            }
+
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long,
+            ) {
+                if (released || droppedFrames <= 0) return
+                val speed = if (temporaryFastRateActive) 2.0f else persistedSpeed
+                BvLogManager.i("video_drop decoder=${activeVideoDecoderName.ifBlank { "unknown" }} speed=${String.format(Locale.US, "%.2g", speed)} count=$droppedFrames elapsed_ms=$elapsedMs")
+            }
+        })
 
         mediaSession = try {
             MediaSession(appContext, "biliview_${System.nanoTime()}").apply {
@@ -151,12 +219,13 @@ class BvPlayerController(
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         val phase = BiliCore.playerPhase(playerHandle)
-                        if (phase == BiliCore.PHASE_PLAYING) {
+                        if (phase == BiliCore.PHASE_PLAYING || phase == BiliCore.PHASE_READY) {
                             BiliCore.playerEvent(playerHandle, BiliCore.EVENT_BUFFER_START, 0)
                             emitSnapshot()
                         }
                     }
                     Player.STATE_READY -> {
+                        initialLoading = false
                         val phase = BiliCore.playerPhase(playerHandle)
                         if (phase == BiliCore.PHASE_BUFFERING) {
                             BiliCore.playerEvent(playerHandle, BiliCore.EVENT_BUFFER_END, 0)
@@ -197,6 +266,7 @@ class BvPlayerController(
 
             override fun onRenderedFirstFrame() {
                 if (released) return
+                initialLoading = false
                 val ttfb = (System.currentTimeMillis() - startRequestedAtMs).toInt().coerceAtLeast(1)
                 if (activeVideoUrl.isNotBlank()) {
                     BiliCore.cdnNote(activeVideoUrl, 1, ttfb)
@@ -213,6 +283,7 @@ class BvPlayerController(
                 }
                 if (tryFailover()) return
 
+                initialLoading = false
                 BiliCore.playerEvent(playerHandle, BiliCore.EVENT_FAILED, 7)
                 emitSnapshot()
                 listener?.onPlaybackError("视频播放失败，请点击重试")
@@ -248,6 +319,9 @@ class BvPlayerController(
         pendingSeekMs = -1L
         pendingPlayWhenReady = true
         lastHeartbeatUptimeMs = 0L
+        activeVideoDecoderName = ""
+        preferredQn = resolvePreferredQn()
+        initialLoading = true
 
         exoPlayer.stop()
         BiliCore.playerEvent(playerHandle, BiliCore.EVENT_RESET, 0)
@@ -280,13 +354,16 @@ class BvPlayerController(
             val body = fetchPlayurl(bvid, cid, preferredQn)
             if (released || gen != loadGen) return@launch
             if (body == null) {
+                initialLoading = false
                 BiliCore.playerEvent(playerHandle, BiliCore.EVENT_FAILED, 1)
                 emitSnapshot()
                 listener?.onPlaybackError("播放地址获取失败，请重试")
                 return@launch
             }
+            logPlayurlDiagnostic(bvid, cid, preferredQn, body)
 
             if (BiliCore.playerLoadPlayurl(playerHandle, body) != 0) {
+                initialLoading = false
                 val msg = BiliCore.lastError().ifBlank { "当前视频暂不支持播放" }
                 emitSnapshot()
                 listener?.onPlaybackError(msg)
@@ -314,16 +391,19 @@ class BvPlayerController(
         val gen = ++loadGen
         val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         val wasPlaying = exoPlayer.playWhenReady
+        initialLoading = true
 
         scope.launch {
             val body = fetchPlayurl(currentBvid, currentCid, targetQn)
             if (released || gen != loadGen || body == null) {
+                initialLoading = false
                 BiliCore.playerCancelSwitch(playerHandle)
                 return@launch
             }
             if (BiliCore.playerLoadSwitchPlayurl(playerHandle, body) != 0 ||
                 BiliCore.playerApplySwitch(playerHandle) != 0
             ) {
+                initialLoading = false
                 BiliCore.playerCancelSwitch(playerHandle)
                 return@launch
             }
@@ -343,6 +423,7 @@ class BvPlayerController(
         currentCid = targetCid
         failoverIndex = 0
         lastHeartbeatUptimeMs = 0L
+        initialLoading = true
         reportHeartbeat(completed = false)
 
         BiliCore.danmakuReset(danmakuHandle, targetCid)
@@ -351,12 +432,14 @@ class BvPlayerController(
         scope.launch {
             val body = fetchPlayurl(currentBvid, targetCid, preferredQn)
             if (released || gen != loadGen || body == null) {
+                initialLoading = false
                 BiliCore.playerCancelSwitch(playerHandle)
                 return@launch
             }
             if (BiliCore.playerLoadSwitchPlayurl(playerHandle, body) != 0 ||
                 BiliCore.playerApplySwitch(playerHandle) != 0
             ) {
+                initialLoading = false
                 BiliCore.playerCancelSwitch(playerHandle)
                 return@launch
             }
@@ -464,11 +547,14 @@ class BvPlayerController(
         if (!released) exoPlayer.playWhenReady = true
     }
 
+    fun isInitialLoading(): Boolean = initialLoading
+
     fun seekTo(ms: Long) {
         if (released) return
         val clamped = ms.coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
         exoPlayer.seekTo(clamped)
         BiliCore.danmakuSeek(danmakuHandle, clamped)
+        listener?.onDanmakuSeek(clamped)
     }
 
     fun retry() {
@@ -477,7 +563,40 @@ class BvPlayerController(
         }
     }
 
+    private fun resolvePreferredQn(): Int {
+        val saved = prefs.getInt("BNPreferredQuality", 0)
+        if (saved == 112) return 116
+        if (saved >= 64) return saved
+        return if (AccountSession.isMainLoggedIn()) 116 else 64
+    }
+
+    private fun logPlayurlDiagnostic(bvid: String, cid: Long, reqQn: Int, body: String) {
+        try {
+            val data = JSONObject(body).optJSONObject("data") ?: return
+            val acceptArr = data.optJSONArray("accept_quality")
+            val acceptList = buildList {
+                if (acceptArr != null) {
+                    for (i in 0 until acceptArr.length()) {
+                        add(acceptArr.optInt(i))
+                    }
+                }
+            }
+            val dashObj = data.optJSONObject("dash")
+            val videosArr = dashObj?.optJSONArray("video")
+            val trackPairs = LinkedHashSet<String>()
+            if (videosArr != null) {
+                for (i in 0 until videosArr.length()) {
+                    val v = videosArr.optJSONObject(i) ?: continue
+                    trackPairs.add("${v.optInt("id")}:${v.optInt("codecid")}")
+                }
+            }
+            BvLogManager.i("playurl_diag bvid=$bvid cid=$cid req_qn=$reqQn accept=$acceptList tracks=$trackPairs")
+        } catch (_: Throwable) {
+        }
+    }
+
     private suspend fun fetchPlayurl(bvid: String, cid: Long, qn: Int): String? {
+        BvHttpClient.ensureSessionReady()
         val dashUrl = BiliCore.apiDashPlayurlUrl(bvid, cid, qn)
         if (dashUrl != null) {
             val res = BvHttpClient.rawGet(dashUrl, accountSlot = -1)
@@ -489,6 +608,7 @@ class BvPlayerController(
 
     private fun preparePlayback(snap: PlayerSnapshot, seekMs: Long, play: Boolean) {
         val source = buildMediaSource(snap, failoverIndex) ?: run {
+            initialLoading = false
             listener?.onPlaybackError("无法构建媒体播放源")
             return
         }
@@ -620,7 +740,9 @@ class BvPlayerController(
             currentSnapshot?.mediaType != "dash"
     }
 
-    fun currentStatsText(): String {
+    fun currentVideoDecoderName(): String = activeVideoDecoderName
+
+    fun currentStatsText(renderFps: Float = 0f, displayHz: Float = 0f): String {
         val snap = currentSnapshot
         val vFmt = exoPlayer.videoFormat
         val aFmt = exoPlayer.audioFormat
@@ -664,7 +786,8 @@ class BvPlayerController(
             else -> "Video"
         }
         val vBitrate = formatBitrate((snap?.dashVideo?.bandwidth ?: 0L).takeIf { it > 0L } ?: (vFmt?.bitrate?.toLong()?.takeIf { it > 0L } ?: 0L))
-        val videoText = if (rawVCodec.isNotBlank()) "$rawVCodec ($vFamily) · $vBitrate" else "$vFamily · $vBitrate"
+        val decSuffix = activeVideoDecoderName.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+        val videoText = if (rawVCodec.isNotBlank()) "$rawVCodec ($vFamily) · $vBitrate$decSuffix" else "$vFamily · $vBitrate$decSuffix"
 
         val hasAudio = snap?.mediaType != "dash" || snap.dashAudio != null || aFmt != null
         val audioText = if (!hasAudio) {
@@ -699,6 +822,14 @@ class BvPlayerController(
             else -> "关闭模式 · 原始电平"
         }
 
+        val fpsLine = when {
+            renderFps >= 5f && displayHz > 1f ->
+                String.format(Locale.US, "\n渲染帧率: %.1f fps · 屏幕 %.0f Hz", renderFps, displayHz)
+            displayHz > 1f ->
+                String.format(Locale.US, "\n屏幕刷新率: %.0f Hz (弹幕待机)", displayHz)
+            else -> ""
+        }
+
         return buildString {
             append("视频编号: ").append(bvidStr).append(" · CID ").append(currentCid).append(" · ").append(playState).append('\n')
             append("画质分辨率: ").append(resText).append('\n')
@@ -707,6 +838,7 @@ class BvPlayerController(
             append("传输缓冲: ").append(proto).append(" · 缓冲 ").append(String.format(Locale.US, "%.1fs", bufSec)).append('\n')
             append("CDN: ").append(cdnHost).append(failoverSuffix).append('\n')
             append("音量均衡: ").append(loudText)
+            append(fpsLine)
         }
     }
 
@@ -759,6 +891,7 @@ class BvPlayerController(
         if (released) return
         saveProgress(completed = false)
         reportHeartbeat(completed = false)
+        initialLoading = false
         released = true
         listener = null
         try {

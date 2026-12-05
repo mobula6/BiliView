@@ -1,18 +1,27 @@
 package com.dsh.bilinative.ui.account
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.dsh.bilinative.ui.common.BvLoadingSpinnerView
 import android.widget.TextView
 import com.dsh.bilinative.R
@@ -33,11 +42,40 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal object QrMatrixParser {
+    data class QrMatrix(val size: Int, val flatBits: String)
+
+    fun parse(rawJson: String?): QrMatrix? {
+        if (rawJson.isNullOrBlank()) return null
+        return try {
+            val json = org.json.JSONObject(rawJson)
+            val size = json.optInt("size", 0)
+            if (size <= 0) return null
+            val expectedLen = size * size
+            val flat = json.optString("modules", "")
+            if (flat.length >= expectedLen) {
+                return QrMatrix(size, flat.substring(0, expectedLen))
+            }
+            val rows = json.optJSONArray("rows") ?: return null
+            if (rows.length() != size) return null
+            val sb = StringBuilder(expectedLen)
+            for (y in 0 until size) {
+                val row = rows.optString(y)
+                if (row.length < size) return null
+                sb.append(row, 0, size)
+            }
+            QrMatrix(size, sb.toString())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
+
 /**
  * 1:1 port of iOS `BNLoginViewController`:
  * - `420 x 450dp` `BackgroundElevated` modal card (`r = 16dp`, shadow elevation `16dp`)
  * - `44dp` top-right close button (`ic_close_18`)
- * - White `224dp` (`r = 12dp`) QR plate with `200dp` ZXing QR code
+ * - White `224dp` (`r = 12dp`) QR plate with `200dp` sharp Rust-encoded QR code
  * - QR alpha dims to `0.16f` on login success (holding `ic_check_filled_18` + `0.85s` before dismiss),
  *   and `0.28f` when expired
  * - `44dp` `ControlFill` (`r = 8dp`) `"刷新二维码"` button & footer `"扫码登录后观看高画质视频"`
@@ -48,22 +86,36 @@ class QrLoginDialog @JvmOverloads constructor(
     private val onSuccess: () -> Unit = {},
     private val titleOverride: String? = null,
     private val subtitleOverride: String? = null,
-) : Dialog(context) {
+) : Dialog(context, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pollJob: Job? = null
     private var dismissing = false
 
+    private lateinit var modalRoot: FrameLayout
+    private lateinit var modalCard: FrameLayout
     private lateinit var qrImage: ImageView
     private lateinit var loadingSpinner: BvLoadingSpinnerView
     private lateinit var successIcon: ImageView
     private lateinit var statusLabel: TextView
     private lateinit var refreshButton: TextView
 
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
-        window?.setBackgroundDrawable(ColorDrawable(0))
+        window?.let { win ->
+            win.setBackgroundDrawable(ColorDrawable(0))
+            win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            win.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            win.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
+            WindowCompat.setDecorFitsSystemWindows(win, false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                win.attributes = win.attributes.apply {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
 
         val card = FrameLayout(context).apply {
             background = GradientDrawable().apply {
@@ -72,7 +124,9 @@ class QrLoginDialog @JvmOverloads constructor(
             }
             elevation = BvTheme.dp(16).toFloat()
             minimumHeight = BvTheme.dp(450)
+            isClickable = true
         }
+        modalCard = card
 
         val closeBtn = FrameLayout(context).apply {
             isClickable = true
@@ -208,11 +262,29 @@ class QrLoginDialog @JvmOverloads constructor(
             (context.resources.displayMetrics.widthPixels - BvTheme.dp(32)).coerceAtLeast(BvTheme.dp(280))
         )
         val root = FrameLayout(context).apply {
+            setBackgroundColor(BvTheme.color(ColorRole.Overlay))
             setPadding(BvTheme.dp(16), BvTheme.dp(16), BvTheme.dp(16), BvTheme.dp(16))
             addView(card, FrameLayout.LayoutParams(cardWidthPx, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            setOnClickListener { dismiss() }
         }
+        modalRoot = root
         setContentView(root)
+        window?.let { win ->
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            WindowCompat.getInsetsController(win, win.decorView).apply {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.statusBars())
+            }
+        }
         setCanceledOnTouchOutside(true)
+
+        if (!BvTheme.reduceMotion) {
+            root.alpha = 0f
+            card.scaleX = 0.94f
+            card.scaleY = 0.94f
+            root.animate().alpha(1f).setDuration(BvTheme.Motion.FADE_MS).setInterpolator(DecelerateInterpolator()).start()
+            card.animate().scaleX(1f).scaleY(1f).setDuration(BvTheme.Motion.FADE_MS).setInterpolator(DecelerateInterpolator(1.6f)).start()
+        }
 
         startQrFlow()
     }
@@ -253,7 +325,12 @@ class QrLoginDialog @JvmOverloads constructor(
                 showError("二维码绘制失败", dimQr = false)
                 return@launch
             }
-            qrImage.setImageBitmap(bmp)
+            qrImage.setImageDrawable(
+                BitmapDrawable(context.resources, bmp).apply {
+                    isFilterBitmap = false
+                    setAntiAlias(false)
+                },
+            )
             qrImage.alpha = 1f
             statusLabel.text = snap.message.ifBlank { "等待手机扫码" }
             statusLabel.setTextColor(BvTheme.color(ColorRole.TextPrimary))
@@ -327,23 +404,50 @@ class QrLoginDialog @JvmOverloads constructor(
     }
 
     override fun dismiss() {
+        if (dismissing) return
         dismissing = true
         pollJob?.cancel()
         scope.cancel()
-        super.dismiss()
+        if (BvTheme.reduceMotion || !::modalRoot.isInitialized || !::modalCard.isInitialized) {
+            super.dismiss()
+            return
+        }
+        var completed = false
+        modalCard.animate().cancel()
+        modalRoot.animate().cancel()
+        modalCard.animate().scaleX(0.95f).scaleY(0.95f).setDuration(110L).start()
+        modalRoot.animate()
+            .alpha(0f)
+            .setDuration(110L)
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (!completed) {
+                        completed = true
+                        super@QrLoginDialog.dismiss()
+                    }
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    if (!completed) {
+                        completed = true
+                        super@QrLoginDialog.dismiss()
+                    }
+                }
+            })
+            .start()
     }
 
     private fun encodeQrBitmap(content: String, sizePx: Int): Bitmap? {
         return try {
             val raw = BiliCore.qrEncodeJson(content) ?: return null
-            val json = org.json.JSONObject(raw)
-            val modules = json.optInt("size", 0)
-            val rows = json.optJSONArray("rows") ?: return null
-            if (modules <= 0 || rows.length() != modules) return null
-
-            val quiet = 1
+            val matrix = QrMatrixParser.parse(raw) ?: return null
+            val modules = matrix.size
+            val bits = matrix.flatBits
+            val quiet = 2
             val totalModules = modules + quiet * 2
-            val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val modulePx = (sizePx / totalModules).coerceAtLeast(2)
+            val bmpSize = totalModules * modulePx
+            val bmp = Bitmap.createBitmap(bmpSize, bmpSize, Bitmap.Config.ARGB_8888)
             val canvas = android.graphics.Canvas(bmp)
             canvas.drawColor(BvTheme.QR_BACKGROUND)
             val paint = android.graphics.Paint().apply {
@@ -351,16 +455,14 @@ class QrLoginDialog @JvmOverloads constructor(
                 isAntiAlias = false
                 style = android.graphics.Paint.Style.FILL
             }
-            val scale = sizePx.toFloat() / totalModules.toFloat()
             for (y in 0 until modules) {
-                val row = rows.optString(y)
-                val top = kotlin.math.floor((y + quiet) * scale)
-                val bottom = kotlin.math.ceil((y + quiet + 1) * scale)
-                for (x in 0 until minOf(modules, row.length)) {
-                    if (row[x] == '1') {
-                        val left = kotlin.math.floor((x + quiet) * scale)
-                        val right = kotlin.math.ceil((x + quiet + 1) * scale)
-                        canvas.drawRect(left, top, right, bottom, paint)
+                val top = (y + quiet) * modulePx.toFloat()
+                val bottom = top + modulePx
+                val rowOffset = y * modules
+                for (x in 0 until modules) {
+                    if (bits[rowOffset + x] == '1') {
+                        val left = (x + quiet) * modulePx.toFloat()
+                        canvas.drawRect(left, top, left + modulePx, bottom, paint)
                     }
                 }
             }

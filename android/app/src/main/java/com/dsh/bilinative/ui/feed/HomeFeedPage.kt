@@ -27,6 +27,7 @@ import com.dsh.bilinative.theme.BvTheme
 import com.dsh.bilinative.theme.BvTheme.ColorRole
 import com.dsh.bilinative.theme.BvTheme.TextRole
 import com.dsh.bilinative.ui.common.BvComponents
+import com.dsh.bilinative.ui.common.ProgressiveTopBlurLayout
 import com.dsh.bilinative.ui.common.StateOverlayView
 import com.dsh.bilinative.ui.player.BvPlaybackSettings
 import kotlinx.coroutines.CoroutineScope
@@ -63,6 +64,7 @@ class HomeFeedPage(
     private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
     private val swipeRefresh = SwipeRefreshLayout(context)
+    private val topBlurLayout = ProgressiveTopBlurLayout(context)
     private val recycler = RecyclerView(context)
     private val stateOverlay = StateOverlayView(context)
 
@@ -79,14 +81,25 @@ class HomeFeedPage(
     private var requestGen = 0
     private var footerState = FooterState.HIDDEN
     private var hasLoadedOnce = false
-    private var hasHiddenSinceLoad = false
-    private var lastLoadedAtMs = 0L
     private var currentCols = 2
     private var expectedCoverW = 0
     private var expectedCoverH = 0
     private var lastPrefetchPos = -1
+    private var lastWidthDp = 0
+    private var lastBottomDockInsetPx = 0
+    private var lastTopInsetPx = 0
+    private var lastHorizontalExtraPx = 0
     private var activeDislikeCard: WeakReference<VideoCardView>? = null
     private var networkListenerRegistered = false
+    private val gridColumnsListener = BvPlaybackSettings.GridColumnsListener {
+        if (lastWidthDp > 0) {
+            post {
+                if (isAttachedToWindow) {
+                    updateGridWidth(lastWidthDp, lastBottomDockInsetPx, lastTopInsetPx, lastHorizontalExtraPx)
+                }
+            }
+        }
+    }
 
     private enum class FooterState { HIDDEN, LOADING, ERROR, END }
 
@@ -106,6 +119,7 @@ class HomeFeedPage(
             addItemDecoration(spacingDecoration)
             itemAnimator = null
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     BvGlassBackdropCoordinator.notifyContentScrolled(dy)
@@ -137,7 +151,10 @@ class HomeFeedPage(
         }
 
         swipeRefresh.setOnRefreshListener { refresh() }
-        swipeRefresh.addView(recycler, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        swipeRefresh.setOnChildScrollUpCallback { _, _ -> recycler.canScrollVertically(-1) }
+        topBlurLayout.attachRecyclerView(recycler)
+        topBlurLayout.addView(recycler, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        swipeRefresh.addView(topBlurLayout, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(swipeRefresh, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(stateOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
@@ -150,6 +167,10 @@ class HomeFeedPage(
             BvNetworkMonitor.addListener(this)
             networkListenerRegistered = true
         }
+        BvPlaybackSettings.addGridColumnsListener(gridColumnsListener)
+        if (lastWidthDp > 0) {
+            updateGridWidth(lastWidthDp, lastBottomDockInsetPx, lastTopInsetPx, lastHorizontalExtraPx)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -158,6 +179,7 @@ class HomeFeedPage(
             BvNetworkMonitor.removeListener(this)
             networkListenerRegistered = false
         }
+        BvPlaybackSettings.removeGridColumnsListener(gridColumnsListener)
         dismissActiveDislikeOverlay(animated = false)
         scope.cancel()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -165,32 +187,15 @@ class HomeFeedPage(
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (changedView === this) {
-            if (visibility != VISIBLE) {
-                dismissActiveDislikeOverlay(animated = false)
-                if (hasLoadedOnce) hasHiddenSinceLoad = true
-            } else {
-                maybeAutoRefreshOnReturn()
-            }
+        if (changedView === this && visibility != VISIBLE) {
+            dismissActiveDislikeOverlay(animated = false)
         }
     }
 
-    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
-        super.onWindowFocusChanged(hasWindowFocus)
-        if (hasWindowFocus && isShown) {
-            maybeAutoRefreshOnReturn()
-        }
-    }
-
-    private fun maybeAutoRefreshOnReturn() {
+    fun refreshIfStaleFromBackground(backgroundElapsedMs: Long) {
         if (feedSource != BiliCore.FEED_RECOMMEND || !hasLoadedOnce || loading) return
-        if (!BvPlaybackSettings.autoRefreshHome) {
-            hasHiddenSinceLoad = false
-            return
-        }
-        val elapsed = System.currentTimeMillis() - lastLoadedAtMs
-        if (hasHiddenSinceLoad || elapsed >= 60_000L) {
-            hasHiddenSinceLoad = false
+        if (!BvPlaybackSettings.autoRefreshHome) return
+        if (backgroundElapsedMs >= 10L * 60_000L) {
             refresh()
         }
     }
@@ -244,19 +249,28 @@ class HomeFeedPage(
 
     private fun prefetchAhead(startIdx: Int) {
         if (expectedCoverW <= 0 || expectedCoverH <= 0 || startIdx >= items.size) return
-        val radius = BvTheme.dpF(BvTheme.Radius.COVER)
         val end = (startIdx + currentCols * 2).coerceAtMost(items.size)
         for (i in startIdx until end) {
-            BvImageLoader.prefetchCover(context, items[i].coverUrl, expectedCoverW, expectedCoverH, radius)
+            BvImageLoader.prefetchCover(context, items[i].coverUrl, expectedCoverW, expectedCoverH, 0f)
         }
     }
 
     fun updateGridWidth(widthDp: Int, bottomDockInsetPx: Int, topInsetPx: Int, horizontalExtraPx: Int = 0) {
-        val cols = when {
-            widthDp < 340 -> 1
-            widthDp < 620 -> 2
-            widthDp < 880 -> 3
-            else -> 4
+        lastWidthDp = widthDp
+        lastBottomDockInsetPx = bottomDockInsetPx
+        lastTopInsetPx = topInsetPx
+        lastHorizontalExtraPx = horizontalExtraPx
+
+        val customCols = BvPlaybackSettings.homeGridColumns
+        val cols = if (customCols in 1..2) {
+            customCols
+        } else {
+            when {
+                widthDp < 340 -> 1
+                widthDp < 620 -> 2
+                widthDp < 880 -> 3
+                else -> 4
+            }
         }
         val edgeDp = if (widthDp < 420) BvTheme.Layout.EDGE_COMPACT else BvTheme.Layout.EDGE_WIDE
         val edgePx = BvTheme.dp(edgeDp) + horizontalExtraPx
@@ -267,16 +281,21 @@ class HomeFeedPage(
         val usablePx = (totalWidthPx - edgePx * 2 - BvTheme.dp(BvTheme.Layout.GRID_GAP) * (cols - 1)).coerceAtLeast(160)
         val cardW = usablePx / cols
         val cardH = (cardW * 9f / 16f).toInt().coerceAtLeast(90)
-        if (expectedCoverW != cardW || expectedCoverH != cardH) {
+        val sizeChanged = expectedCoverW != cardW || expectedCoverH != cardH
+        if (sizeChanged) {
             expectedCoverW = cardW
             expectedCoverH = cardH
         }
 
-        if (cols != currentCols) {
+        if (cols != currentCols || sizeChanged) {
             currentCols = cols
             layoutManager.spanCount = cols
             spacingDecoration.cols = cols
+            for (i in 0 until recycler.childCount) {
+                (recycler.getChildAt(i) as? VideoCardView)?.setExpectedCoverSize(cardW, cardH)
+            }
             recycler.invalidateItemDecorations()
+            if (items.isNotEmpty()) adapter.notifyDataSetChanged()
         }
     }
 
@@ -343,8 +362,6 @@ class HomeFeedPage(
             val page = BiliModels.parseFeedPage(parsedJson)
             loading = false
             hasLoadedOnce = true
-            hasHiddenSinceLoad = false
-            lastLoadedAtMs = System.currentTimeMillis()
             swipeRefresh.isRefreshing = false
             showSkeleton = false
             items.clear()
@@ -498,6 +515,7 @@ class HomeFeedPage(
             if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT
             else BvTheme.color(ColorRole.Background),
         )
+        topBlurLayout.invalidateBackdropAndBlur()
         swipeRefresh.setColorSchemeColors(BvTheme.color(ColorRole.Accent))
         swipeRefresh.setProgressBackgroundColorSchemeColor(BvTheme.color(ColorRole.BackgroundElevated))
         stateOverlay.applyTheme()

@@ -77,6 +77,10 @@ pub struct Engine {
     last_time_ms: i64,
     cursor: usize,
     active: Vec<Active>,
+    revision: u64,
+    last_layout_w: f64,
+    last_layout_h: f64,
+    last_layout_font: f64,
 }
 
 impl Default for Engine {
@@ -89,6 +93,10 @@ impl Default for Engine {
             last_time_ms: -1,
             cursor: 0,
             active: Vec::new(),
+            revision: 1,
+            last_layout_w: 0.0,
+            last_layout_h: 0.0,
+            last_layout_font: 0.0,
         }
     }
 }
@@ -227,6 +235,10 @@ impl Engine {
         Self::default()
     }
 
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
     pub fn reset(&mut self, cid: i64) {
         self.cid = cid;
         self.items.clear();
@@ -234,6 +246,7 @@ impl Engine {
         self.last_time_ms = -1;
         self.cursor = 0;
         self.active.clear();
+        self.bump_revision();
     }
 
     pub fn ingest_segment(&mut self, segment: i32, bytes: &[u8]) -> Result<(), String> {
@@ -295,9 +308,11 @@ impl Engine {
                 self.last_time_ms = -1;
                 self.cursor = 0;
                 self.active.clear();
+                self.bump_revision();
             } else if !append_in_order {
                 let rewind = (self.last_time_ms - SCROLL_LIFE_MS).max(0);
                 self.cursor = self.items.partition_point(|item| item.time_ms < rewind);
+                self.bump_revision();
             }
         }
         Ok(())
@@ -307,6 +322,7 @@ impl Engine {
         self.last_time_ms = -1;
         self.cursor = 0;
         self.active.clear();
+        self.bump_revision();
     }
 
     pub fn apply_config(&mut self, body: &str) -> Result<(), String> {
@@ -342,9 +358,13 @@ impl Engine {
             self.last_time_ms = -1;
             self.cursor = 0;
             self.active.clear();
+            self.bump_revision();
         }
         if !self.config.enabled {
-            self.active.clear();
+            if !self.active.is_empty() {
+                self.active.clear();
+            }
+            self.bump_revision();
         }
         Ok(())
     }
@@ -364,13 +384,25 @@ impl Engine {
         )
     }
 
-    pub fn active_json(&mut self, time_ms: i64, width: f64, height: f64, base_font: f64) -> String {
+    fn advance_active(&mut self, time_ms: i64, width: f64, height: f64, base_font: f64) -> (u64, bool) {
         if !self.config.enabled || width <= 1.0 || height <= 1.0 {
-            if !self.config.enabled {
+            if !self.active.is_empty() {
                 self.active.clear();
+                self.bump_revision();
             }
-            return "{\"items\":[],\"enabled\":false}".to_string();
+            return (self.revision, false);
         }
+
+        let layout_changed = (width - self.last_layout_w).abs() > 0.5
+            || (height - self.last_layout_h).abs() > 0.5
+            || (base_font - self.last_layout_font).abs() > 0.1;
+        if layout_changed {
+            self.last_layout_w = width;
+            self.last_layout_h = height;
+            self.last_layout_font = base_font;
+        }
+
+        let mut changed = layout_changed;
         let jump = if self.last_time_ms < 0 {
             true
         } else {
@@ -378,18 +410,47 @@ impl Engine {
         };
         if jump {
             self.sync_active(time_ms, width, height, base_font);
+            changed = true;
         } else if time_ms >= self.last_time_ms {
+            let before = self.active.len();
             self.spawn_until(time_ms, width, height, base_font);
+            if self.active.len() != before {
+                changed = true;
+            }
         }
+        let before_retain = self.active.len();
         self.active
             .retain(|item| time_ms >= item.spawn_ms && time_ms - item.spawn_ms < item.life_ms);
-        self.active.truncate(MAX_ACTIVE);
+        if self.active.len() != before_retain {
+            changed = true;
+        }
+        if self.active.len() > MAX_ACTIVE {
+            self.active.truncate(MAX_ACTIVE);
+            changed = true;
+        }
         self.last_time_ms = time_ms;
+        if changed {
+            self.bump_revision();
+        }
+        (self.revision, !self.active.is_empty())
+    }
+
+    pub fn advance_token(&mut self, time_ms: i64, width: f64, height: f64, base_font: f64) -> u64 {
+        let (rev, has_items) = self.advance_active(time_ms, width, height, base_font);
+        (rev << 1) | u64::from(has_items)
+    }
+
+    pub fn active_json(&mut self, time_ms: i64, width: f64, height: f64, base_font: f64) -> String {
+        if !self.config.enabled || width <= 1.0 || height <= 1.0 {
+            let _ = self.advance_active(time_ms, width, height, base_font);
+            return "{\"items\":[],\"enabled\":false}".to_string();
+        }
+        let _ = self.advance_active(time_ms, width, height, base_font);
         // Borrow the active set instead of cloning every item (including its
-        // String) on every display tick. At 60 fps the old clone allocated
+        // String) on every display tick. At 60/80+ fps the old clone allocated
         // thousands of short-lived strings per second.
         let visible = &self.active;
-        let mut out = String::with_capacity(64 + visible.len() * 150);
+        let mut out = String::with_capacity(64 + visible.len() * 176);
         out.push_str("{\"enabled\":true,\"count\":");
         let _ = write!(out, "{}", visible.len());
         out.push_str(",\"items\":[");
@@ -412,8 +473,8 @@ impl Engine {
             out.push_str(&quote(&item.text));
             let _ = write!(
                 out,
-                ",\"mode\":{},\"c\":{},\"fs\":{:.1},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1}}}",
-                item.mode, item.color, item.font_size, x, y, item.width, item.height
+                ",\"mode\":{},\"c\":{},\"fs\":{:.1},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"s\":{},\"l\":{}}}",
+                item.mode, item.color, item.font_size, x, y, item.width, item.height, item.spawn_ms, item.life_ms
             );
         }
         out.push_str("]}");
@@ -945,5 +1006,23 @@ mod tests {
         let after = engine.active_json(403_000, 1112.0, 625.0, 21.0);
         assert!(after.contains("第二段首条"));
         assert!(after.contains("第二段次条"));
+    }
+
+    #[test]
+    fn advance_token_stays_stable_between_spawns_and_changes_on_spawn_and_expire() {
+        let mut engine = Engine::new();
+        engine.reset(9);
+        engine
+            .ingest_segment(1, &segment(&[elem(1, 1000, 1, "稳定弹幕", 0xFFFFFF)]))
+            .unwrap();
+        let t0 = engine.advance_token(1000, 1000.0, 600.0, 18.0);
+        assert_eq!(t0 & 1, 1);
+        let t1 = engine.advance_token(1200, 1000.0, 600.0, 18.0);
+        assert_eq!(t1, t0);
+        let t2 = engine.advance_token(1500, 1000.0, 600.0, 18.0);
+        assert_eq!(t2, t0);
+        let t_expire = engine.advance_token(10500, 1000.0, 600.0, 18.0);
+        assert_ne!(t_expire, t0);
+        assert_eq!(t_expire & 1, 0);
     }
 }

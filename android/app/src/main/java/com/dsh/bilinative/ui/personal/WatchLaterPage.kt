@@ -5,22 +5,19 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
-import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
@@ -75,10 +72,11 @@ class WatchLaterPage(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
-    private val rootCol = LinearLayout(context)
+    private val rootCol = FrameLayout(context)
     private val headerHolder = BvComponents.createSubpageHeader(context, "稍后再看", "", maxWidthDp = 920) {
         if (!onHostBackPressed()) onBack()
     }
+    private val headerHelper = com.dsh.bilinative.ui.common.CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 0)
     private val multiSelectBtn = TextView(context)
     private val gridToggleBtn = ImageView(context)
 
@@ -96,7 +94,7 @@ class WatchLaterPage(
     private val bodyHost = object : FrameLayout(context) {
         override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
             if (child === listWrap && toolbarHost.visibility == View.VISIBLE) {
-                val clipTop = (toolbarHost.height + toolbarHost.translationY).coerceIn(0f, height.toFloat())
+                val clipTop = (toolbarHost.bottom + toolbarHost.translationY).coerceIn(0f, height.toFloat())
                 if (clipTop > 0.5f) {
                     val save = canvas.save()
                     canvas.clipRect(0f, clipTop, width.toFloat(), height.toFloat())
@@ -148,7 +146,7 @@ class WatchLaterPage(
     private var lastWidthPx = 0
 
     init {
-        rootCol.orientation = LinearLayout.VERTICAL
+        isClickable = true
 
         val headerRow = (headerHolder.root as ViewGroup).getChildAt(0) as LinearLayout
         multiSelectBtn.apply {
@@ -182,7 +180,7 @@ class WatchLaterPage(
                 marginStart = BvTheme.dp(4)
             },
         )
-        rootCol.addView(headerHolder.root, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        // Attached into rootCol below after toolbar setup
 
         // Responsive collapsible toolbar
         filterBar.setTitles(listOf("全部", "未看完"))
@@ -242,7 +240,7 @@ class WatchLaterPage(
                 toolbarHeightPx = h
                 updateBottomPadding()
                 if (toolbarCollapsed) {
-                    toolbarHost.translationY = -h.toFloat()
+                    toolbarHost.translationY = -(h + headerHelper.desiredTopPaddingPx()).toFloat()
                     bodyHost.invalidate()
                 }
             }
@@ -253,10 +251,14 @@ class WatchLaterPage(
         recycler.apply {
             layoutManager = gridLayoutManager
             adapter = adapterRef()
-            itemAnimator = null
+            itemAnimator = DefaultItemAnimator().apply {
+                supportsChangeAnimations = false
+                removeDuration = 220L
+                moveDuration = 240L
+            }
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addItemDecoration(spacingDecoration)
-            addOnItemTouchListener(LongPressTouchHelper())
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     if (searchQuery.isEmpty() && !searchInput.hasFocus() && filteredItems.isNotEmpty()) {
@@ -294,7 +296,18 @@ class WatchLaterPage(
         )
         bodyHost.addView(listWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         bodyHost.addView(toolbarHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
-        rootCol.addView(bodyHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        rootCol.addView(bodyHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        rootCol.addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachRecyclerView(
+            recyclerView = recycler,
+            applyAutoTopPadding = false,
+            onCollapseChanged = { offset ->
+                if (!toolbarCollapsed) {
+                    toolbarHost.translationY = -offset
+                    bodyHost.invalidate()
+                }
+            },
+        ) { updateBottomPadding() }
         addView(rootCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // Floating 56dp bulk remove bar
@@ -377,15 +390,22 @@ class WatchLaterPage(
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && w != lastWidthPx) {
             lastWidthPx = w
+            headerHelper.reset()
             val d = resources.displayMetrics.density
-            updateResponsiveLayout(w / d)
+            post {
+                if (isAttachedToWindow) {
+                    updateResponsiveLayout(w / d)
+                    requestLayout()
+                }
+            }
         }
     }
 
     fun applyInsets(topPx: Int, bottomPx: Int) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
-        rootCol.setPadding(0, topPx, 0, 0)
+        val side = if (width >= BvTheme.dp(760)) BvTheme.dp(BvTheme.Layout.EDGE_WIDE) else BvTheme.dp(BvTheme.Layout.EDGE_COMPACT)
+        headerHolder.root.setPadding(side, topPx + BvTheme.dp(8), side, BvTheme.dp(4))
         updateBottomPadding()
     }
 
@@ -399,7 +419,14 @@ class WatchLaterPage(
         val d = resources.displayMetrics.density
         val wDp = if (width > 0) width / d else resources.configuration.screenWidthDp.toFloat()
         val edge = BvTheme.dp(if (wDp < 460f) BvTheme.Layout.EDGE_COMPACT else BvTheme.Layout.EDGE_WIDE)
-        val topPad = effectiveToolbarHeightPx() + BvTheme.dp(10)
+        val headerH = headerHelper.desiredTopPaddingPx().coerceAtLeast(topInsetPx + BvTheme.dp(56))
+        (toolbarHost.layoutParams as? LayoutParams)?.let { lp ->
+            if (lp.topMargin != headerH) {
+                lp.topMargin = headerH
+                toolbarHost.layoutParams = lp
+            }
+        }
+        val topPad = headerH + effectiveToolbarHeightPx() + BvTheme.dp(10)
         val barExtra = if (editingSelection) BvTheme.dp(76) else 0
         recycler.setPadding(edge, topPad, edge, bottomInsetPx + BvTheme.dp(24) + barExtra)
         swipeRefresh.setProgressViewOffset(false, topPad, topPad + BvTheme.dp(48))
@@ -436,9 +463,16 @@ class WatchLaterPage(
         gridLayoutManager.spanCount = spanCountForMode(widthDp)
         spacingDecoration.cols = gridLayoutManager.spanCount
         spacingDecoration.gridMode = gridMode
+        val cols = gridLayoutManager.spanCount.coerceAtLeast(1)
+        val usableW = (cappedW - edge * 2 - BvTheme.dp(BvTheme.Layout.GRID_GAP) * (cols - 1)).coerceAtLeast(160)
+        expectedCoverW = usableW / cols
+        expectedCoverH = (expectedCoverW * 9f / 16f).toInt().coerceAtLeast(90)
         updateBottomPadding()
         recycler.invalidateItemDecorations()
     }
+
+    private var expectedCoverW = 0
+    private var expectedCoverH = 0
 
     private fun rebuildToolbarRows() {
         toolbarInner.removeAllViews()
@@ -481,8 +515,9 @@ class WatchLaterPage(
             toolbarHost.visibility = View.GONE
             return
         }
+        val headerBase = headerHelper.desiredTopPaddingPx()
         val h = effectiveToolbarHeightPx().coerceAtLeast(1)
-        val ty = if (collapsed) -h.toFloat() else 0f
+        val ty = if (collapsed) -(h + headerBase).toFloat() else -headerHelper.currentCollapseOffset()
         val alpha = if (collapsed) 0f else 1f
         toolbarHost.animate().setListener(null).setUpdateListener(null).cancel()
         if (!collapsed) {
@@ -534,6 +569,11 @@ class WatchLaterPage(
         updateGridToggleIcon()
         recycler.invalidateItemDecorations()
         adapter.notifyDataSetChanged()
+        if (!BvTheme.reduceMotion && recycler.isAttachedToWindow) {
+            recycler.animate().cancel()
+            recycler.alpha = 0.35f
+            recycler.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        }
     }
 
     private fun updateGridToggleIcon() {
@@ -668,26 +708,63 @@ class WatchLaterPage(
         applyActionPillsTheme()
     }
 
+    private fun animateBulkBar(show: Boolean) {
+        bulkBar.animate().cancel()
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            bulkBar.visibility = if (show) View.VISIBLE else View.GONE
+            bulkBar.alpha = if (show) 1f else 0f
+            bulkBar.translationY = 0f
+            return
+        }
+        val shift = BvTheme.dpF(24f)
+        if (show) {
+            if (bulkBar.visibility != View.VISIBLE) {
+                bulkBar.visibility = View.VISIBLE
+                bulkBar.alpha = 0f
+                bulkBar.translationY = shift
+            }
+            bulkBar.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(220L)
+                .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                .start()
+        } else if (bulkBar.visibility == View.VISIBLE) {
+            bulkBar.animate()
+                .alpha(0f)
+                .translationY(shift)
+                .setDuration(180L)
+                .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f))
+                .withEndAction {
+                    if (!editingSelection) {
+                        bulkBar.visibility = View.GONE
+                        bulkBar.translationY = 0f
+                    }
+                }
+                .start()
+        }
+    }
+
     private fun enterSelectionMode(initialAid: Long?) {
         if (items.isEmpty()) return
         editingSelection = true
         selectedAids.clear()
         if (initialAid != null && initialAid > 0L) selectedAids.add(initialAid)
-        bulkBar.visibility = View.VISIBLE
         updateHeaderState()
         updateSelectionBarState()
         updateBottomPadding()
-        adapter.notifyDataSetChanged()
+        animateBulkBar(true)
+        adapter.notifyItemRangeChanged(0, filteredItems.size, VideoCardView.PAYLOAD_SELECTION)
     }
 
     private fun exitSelectionMode() {
         if (!editingSelection && selectedAids.isEmpty()) return
         editingSelection = false
         selectedAids.clear()
-        bulkBar.visibility = View.GONE
         updateHeaderState()
         updateBottomPadding()
-        adapter.notifyDataSetChanged()
+        animateBulkBar(false)
+        adapter.notifyItemRangeChanged(0, filteredItems.size, VideoCardView.PAYLOAD_SELECTION)
     }
 
     private fun toggleAidSelected(aid: Long) {
@@ -696,7 +773,12 @@ class WatchLaterPage(
             selectedAids.remove(aid)
         }
         updateSelectionBarState()
-        adapter.notifyDataSetChanged()
+        val idx = filteredItems.indexOfFirst { it.video.aid == aid }
+        if (idx >= 0) {
+            adapter.notifyItemChanged(idx, VideoCardView.PAYLOAD_SELECTION)
+        } else {
+            adapter.notifyItemRangeChanged(0, filteredItems.size, VideoCardView.PAYLOAD_SELECTION)
+        }
     }
 
     private fun toggleSelectAll() {
@@ -708,7 +790,7 @@ class WatchLaterPage(
             selectedAids.addAll(all)
         }
         updateSelectionBarState()
-        adapter.notifyDataSetChanged()
+        adapter.notifyItemRangeChanged(0, filteredItems.size, VideoCardView.PAYLOAD_SELECTION)
     }
 
     private fun updateSelectionBarState() {
@@ -853,8 +935,7 @@ class WatchLaterPage(
     }
 
     private fun applyTheme() {
-        val bg = if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT else BvTheme.color(ColorRole.Background)
-        setBackgroundColor(bg)
+        BvBackgroundManager.applyOpaquePageBackdrop(this)
         BvComponents.applySubpageHeaderTheme(headerHolder)
         updateGridToggleIcon()
         applyActionPillsTheme()
@@ -884,52 +965,6 @@ class WatchLaterPage(
         adapter.notifyDataSetChanged()
     }
 
-    private inner class LongPressTouchHelper : RecyclerView.OnItemTouchListener {
-        private val handler = Handler(Looper.getMainLooper())
-        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        private var downX = 0f
-        private var downY = 0f
-        private var targetAid = 0L
-        private val runnable = Runnable {
-            val aid = targetAid
-            if (!editingSelection && aid > 0L) {
-                recycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                enterSelectionMode(aid)
-            }
-        }
-
-        override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-            if (!gridMode || editingSelection) return false
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.x
-                    downY = e.y
-                    val child = rv.findChildViewUnder(e.x, e.y)
-                    val pos = if (child != null) rv.getChildAdapterPosition(child) else RecyclerView.NO_POSITION
-                    targetAid = filteredItems.getOrNull(pos)?.video?.aid ?: 0L
-                    if (targetAid > 0L) {
-                        handler.postDelayed(runnable, 450L)
-                    }
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(e.x - downX) > touchSlop || abs(e.y - downY) > touchSlop) {
-                        handler.removeCallbacks(runnable)
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    handler.removeCallbacks(runnable)
-                    targetAid = 0L
-                }
-            }
-            return false
-        }
-
-        override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {}
-        override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
-            if (disallowIntercept) handler.removeCallbacks(runnable)
-        }
-    }
-
     private inner class LaterAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount(): Int = filteredItems.size
 
@@ -948,6 +983,19 @@ class WatchLaterPage(
             return object : RecyclerView.ViewHolder(view) {}
         }
 
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
+            if (payloads.contains(VideoCardView.PAYLOAD_SELECTION)) {
+                val item = filteredItems.getOrNull(position) ?: return
+                val isSelected = item.video.aid > 0L && item.video.aid in selectedAids
+                when (val v = holder.itemView) {
+                    is VideoCardView -> v.updateSelectionState(editingSelection, isSelected, animated = true)
+                    is PersonalVideoRow -> v.setEditingSelection(editingSelection, isSelected, animated = true)
+                }
+                return
+            }
+            super.onBindViewHolder(holder, position, payloads)
+        }
+
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val item = filteredItems[position]
             val aid = item.video.aid
@@ -961,7 +1009,11 @@ class WatchLaterPage(
                     duration > 0L && item.progress > 0L -> (item.progress.toFloat() / duration.toFloat()).coerceIn(0.01f, 1f)
                     else -> -1f
                 }
-                (holder.itemView as VideoCardView).bind(
+                val card = holder.itemView as VideoCardView
+                if (expectedCoverW > 0 && expectedCoverH > 0) {
+                    card.setExpectedCoverSize(expectedCoverW, expectedCoverH)
+                }
+                card.bind(
                     item = item.video,
                     mode = VideoCardView.DisplayMode.PERSONAL,
                     datePillText = if (completed) "已看完" else "",
@@ -971,7 +1023,8 @@ class WatchLaterPage(
                     onClick = { v ->
                         if (editingSelection) toggleAidSelected(v.aid) else onOpenVideo(v)
                     },
-                    onRemove = if (editingSelection) null else { _ -> confirmSingleRemove(item) },
+                    onRemove = null,
+                    onLongPress = { v -> enterSelectionMode(v.aid) },
                 )
             } else {
                 val metaParts = buildList {
@@ -988,14 +1041,13 @@ class WatchLaterPage(
                     durationSeconds = duration,
                     showProgress = completed || (item.progress > 0L && duration > 0L),
                     completed = completed,
-                    primaryActionTitle = if (editingSelection) "" else "▶ 播放",
+                    primaryActionTitle = "",
                     editing = editingSelection,
                     selected = isSelected,
                     onRowClick = {
                         if (editingSelection) toggleAidSelected(aid) else onOpenVideo(item.video)
                     },
-                    onPrimaryAction = { onOpenVideo(item.video) },
-                    onRemove = { confirmSingleRemove(item) },
+                    onRemove = null,
                     onLongPress = { enterSelectionMode(aid) },
                 )
             }

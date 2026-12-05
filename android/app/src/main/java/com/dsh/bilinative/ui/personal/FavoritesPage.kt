@@ -5,19 +5,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
-import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -71,10 +68,11 @@ class FavoritesPage(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
-    private val rootCol = LinearLayout(context)
+    private val rootCol = FrameLayout(context)
     private val headerHolder = BvComponents.createSubpageHeader(context, "收藏夹", "") {
         if (!onHostBackPressed()) onBack()
     }
+    private val headerHelper = com.dsh.bilinative.ui.common.CollapsibleHeaderHelper(headerHolder.root, extraGapDp = 0)
     private val multiSelectBtn = TextView(context)
     private val gridToggleBtn = ImageView(context)
 
@@ -153,7 +151,7 @@ class FavoritesPage(
     private val videoAdapter = FavVideoAdapter()
 
     init {
-        rootCol.orientation = LinearLayout.VERTICAL
+        isClickable = true
 
         // Append trailing controls to subpage header row
         val headerRow = headerHolder.root as LinearLayout
@@ -188,7 +186,7 @@ class FavoritesPage(
                 marginStart = BvTheme.dp(4)
             },
         )
-        rootCol.addView(headerHolder.root, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        // Header added overlaid at top of rootCol below
 
         // Left floating folder card (268dp)
         leftCard.orientation = LinearLayout.VERTICAL
@@ -202,6 +200,7 @@ class FavoritesPage(
             layoutManager = LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false)
             adapter = leftFolderAdapter
             itemAnimator = null
+            isVerticalScrollBarEnabled = false
         }
         leftCard.addView(leftFolderRecycler, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
@@ -238,10 +237,14 @@ class FavoritesPage(
         videoRecycler.apply {
             layoutManager = gridLayoutManager
             adapter = videoAdapter
-            itemAnimator = null
+            itemAnimator = DefaultItemAnimator().apply {
+                supportsChangeAnimations = false
+                removeDuration = 220L
+                moveDuration = 240L
+            }
             clipToPadding = false
+            isVerticalScrollBarEnabled = false
             addItemDecoration(spacingDecoration)
-            addOnItemTouchListener(LongPressTouchHelper())
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     if (dualMode && items.isNotEmpty()) {
@@ -276,7 +279,9 @@ class FavoritesPage(
         rightBodyHost.addView(rightHeaderWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
         rightCard.addView(rightBodyHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        rootCol.addView(contentHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        rootCol.addView(contentHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        rootCol.addView(headerHolder.root, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        headerHelper.attachRecyclerView(videoRecycler, applyAutoTopPadding = false) { updateBottomPadding() }
         addView(rootCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // Floating 56dp BNFavBulkBar
@@ -359,21 +364,33 @@ class FavoritesPage(
         if (w > 0 && h > 0 && (w != lastWidthPx || h != lastHeightPx)) {
             lastWidthPx = w
             lastHeightPx = h
+            headerHelper.reset()
             val d = resources.displayMetrics.density
-            rebuildLayout(w / d, h / d)
+            post {
+                if (isAttachedToWindow) {
+                    rebuildLayout(w / d, h / d)
+                    requestLayout()
+                }
+            }
         }
     }
 
     fun applyInsets(topPx: Int, bottomPx: Int) {
         topInsetPx = topPx
         bottomInsetPx = bottomPx
-        rootCol.setPadding(0, topPx, 0, 0)
+        val side = BvTheme.dp(if ((width / resources.displayMetrics.density) < 460f) BvTheme.Layout.EDGE_COMPACT else BvTheme.Layout.EDGE_WIDE)
+        headerHolder.root.setPadding(side, topPx + BvTheme.dp(8), side, BvTheme.dp(4))
         updateBottomPadding()
     }
 
     private fun updateBottomPadding() {
         val barExtra = if (editingSelection) BvTheme.dp(76) else 0
         val pad = BvTheme.dp(16)
+        val headerH = headerHelper.desiredTopPaddingPx().coerceAtLeast(topInsetPx + BvTheme.dp(56))
+        val d = resources.displayMetrics.density
+        val widthDp = if (width > 0) width / d else resources.configuration.screenWidthDp.toFloat()
+        val edge = BvTheme.dp(if (widthDp < 460f) BvTheme.Layout.EDGE_COMPACT else BvTheme.Layout.EDGE_WIDE)
+        contentHost.setPadding(edge, headerH + BvTheme.dp(4), edge, BvTheme.dp(14) + bottomInsetPx)
         val topPad = (if (dualMode) BvTheme.dp(49) else 0) + BvTheme.dp(14)
         videoRecycler.setPadding(pad, topPad, pad, bottomInsetPx + BvTheme.dp(16) + barExtra)
         swipeRefresh.setProgressViewOffset(false, topPad, topPad + BvTheme.dp(48))
@@ -424,8 +441,21 @@ class FavoritesPage(
             contentHost.addView(rightCard, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         }
         updateBottomPadding()
+        val cardW = if (wantDual) {
+            ((width.takeIf { it > 0 } ?: BvTheme.dp(widthDp.toInt())) - edge * 2 - gap - BvTheme.dp(268))
+        } else {
+            ((width.takeIf { it > 0 } ?: BvTheme.dp(widthDp.toInt())) - edge * 2)
+        }
+        val cols = gridLayoutManager.spanCount.coerceAtLeast(1)
+        val innerPad = BvTheme.dp(16)
+        val usableW = (cardW - innerPad * 2 - gap * (cols - 1)).coerceAtLeast(160)
+        expectedCoverW = usableW / cols
+        expectedCoverH = (expectedCoverW * 9f / 16f).toInt().coerceAtLeast(90)
         videoRecycler.invalidateItemDecorations()
     }
+
+    private var expectedCoverW = 0
+    private var expectedCoverH = 0
 
     private fun spanCountForMode(widthDp: Float = resources.configuration.screenWidthDp.toFloat()): Int {
         if (!gridMode) return 1
@@ -450,6 +480,11 @@ class FavoritesPage(
         updateGridToggleIcon()
         videoRecycler.invalidateItemDecorations()
         videoAdapter.notifyDataSetChanged()
+        if (!BvTheme.reduceMotion && videoRecycler.isAttachedToWindow) {
+            videoRecycler.animate().cancel()
+            videoRecycler.alpha = 0.35f
+            videoRecycler.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        }
     }
 
     private fun updateGridToggleIcon() {
@@ -567,6 +602,11 @@ class FavoritesPage(
         hasMore = cached.hasMore
         updateHeaderActions()
         videoAdapter.notifyDataSetChanged()
+        if (!BvTheme.reduceMotion && videoRecycler.isAttachedToWindow) {
+            videoRecycler.animate().cancel()
+            videoRecycler.alpha = 0.35f
+            videoRecycler.animate().alpha(1f).setDuration(BvTheme.Motion.RELEASE_MS).start()
+        }
         if (!cached.cached || cached.items.isEmpty()) {
             loadFolderContents(reset = true)
         } else {
@@ -629,26 +669,63 @@ class FavoritesPage(
         applyActionPillsTheme()
     }
 
+    private fun animateBulkBar(show: Boolean) {
+        bulkBar.animate().cancel()
+        if (BvTheme.reduceMotion || !isAttachedToWindow) {
+            bulkBar.visibility = if (show) View.VISIBLE else View.GONE
+            bulkBar.alpha = if (show) 1f else 0f
+            bulkBar.translationY = 0f
+            return
+        }
+        val shift = BvTheme.dpF(24f)
+        if (show) {
+            if (bulkBar.visibility != View.VISIBLE) {
+                bulkBar.visibility = View.VISIBLE
+                bulkBar.alpha = 0f
+                bulkBar.translationY = shift
+            }
+            bulkBar.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(220L)
+                .setInterpolator(PathInterpolator(0.22f, 1f, 0.36f, 1f))
+                .start()
+        } else if (bulkBar.visibility == View.VISIBLE) {
+            bulkBar.animate()
+                .alpha(0f)
+                .translationY(shift)
+                .setDuration(180L)
+                .setInterpolator(PathInterpolator(0.4f, 0f, 1f, 1f))
+                .withEndAction {
+                    if (!editingSelection) {
+                        bulkBar.visibility = View.GONE
+                        bulkBar.translationY = 0f
+                    }
+                }
+                .start()
+        }
+    }
+
     private fun enterSelectionMode(initialAid: Long?) {
         if (items.isEmpty()) return
         editingSelection = true
         selectedAids.clear()
         if (initialAid != null && initialAid > 0L) selectedAids.add(initialAid)
-        bulkBar.visibility = View.VISIBLE
         updateHeaderActions()
         updateSelectionBarState()
         updateBottomPadding()
-        videoAdapter.notifyDataSetChanged()
+        animateBulkBar(true)
+        videoAdapter.notifyItemRangeChanged(0, items.size, VideoCardView.PAYLOAD_SELECTION)
     }
 
     private fun exitSelectionMode() {
         if (!editingSelection && selectedAids.isEmpty()) return
         editingSelection = false
         selectedAids.clear()
-        bulkBar.visibility = View.GONE
         updateHeaderActions()
         updateBottomPadding()
-        videoAdapter.notifyDataSetChanged()
+        animateBulkBar(false)
+        videoAdapter.notifyItemRangeChanged(0, items.size, VideoCardView.PAYLOAD_SELECTION)
     }
 
     private fun toggleAidSelected(aid: Long) {
@@ -657,7 +734,12 @@ class FavoritesPage(
             selectedAids.remove(aid)
         }
         updateSelectionBarState()
-        videoAdapter.notifyDataSetChanged()
+        val idx = items.indexOfFirst { it.video.aid == aid }
+        if (idx >= 0) {
+            videoAdapter.notifyItemChanged(idx, VideoCardView.PAYLOAD_SELECTION)
+        } else {
+            videoAdapter.notifyItemRangeChanged(0, items.size, VideoCardView.PAYLOAD_SELECTION)
+        }
     }
 
     private fun toggleSelectAll() {
@@ -669,7 +751,7 @@ class FavoritesPage(
             selectedAids.addAll(all)
         }
         updateSelectionBarState()
-        videoAdapter.notifyDataSetChanged()
+        videoAdapter.notifyItemRangeChanged(0, items.size, VideoCardView.PAYLOAD_SELECTION)
     }
 
     private fun updateSelectionBarState() {
@@ -705,11 +787,16 @@ class FavoritesPage(
             val ok = resp?.let { BiliModels.parseActionResult(BiliCore.parseActionResult(it.body)).ok } == true
             if (ok) {
                 BiliCore.contentRemoveFavItem(aid)
+                val removedIdx = items.indexOfFirst { it.video.aid == aid }
                 items.removeAll { it.video.aid == aid }
                 decrementSelectedFolderCount(1)
                 updateHeaderActions()
                 if (items.isEmpty()) showEmptyFolderState()
-                videoAdapter.notifyDataSetChanged()
+                if (removedIdx >= 0) {
+                    videoAdapter.notifyItemRemoved(removedIdx)
+                } else {
+                    videoAdapter.notifyDataSetChanged()
+                }
                 BvComponents.showToast(this@FavoritesPage, "已移出收藏夹")
             } else {
                 BvComponents.showToast(this@FavoritesPage, "移出失败", isError = true)
@@ -825,8 +912,7 @@ class FavoritesPage(
     }
 
     private fun applyTheme() {
-        val bg = if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT else BvTheme.color(ColorRole.Background)
-        setBackgroundColor(bg)
+        BvBackgroundManager.applyOpaquePageBackdrop(this)
         BvComponents.applySubpageHeaderTheme(headerHolder)
         updateGridToggleIcon()
         applyActionPillsTheme()
@@ -862,52 +948,6 @@ class FavoritesPage(
         videoRecycler.recycledViewPool.clear()
         videoRecycler.setItemViewCacheSize(2)
         videoAdapter.notifyDataSetChanged()
-    }
-
-    private inner class LongPressTouchHelper : RecyclerView.OnItemTouchListener {
-        private val handler = Handler(Looper.getMainLooper())
-        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        private var downX = 0f
-        private var downY = 0f
-        private var targetAid = 0L
-        private val runnable = Runnable {
-            val aid = targetAid
-            if (!editingSelection && aid > 0L) {
-                videoRecycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                enterSelectionMode(aid)
-            }
-        }
-
-        override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-            if (!gridMode || editingSelection) return false
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.x
-                    downY = e.y
-                    val child = rv.findChildViewUnder(e.x, e.y)
-                    val pos = if (child != null) rv.getChildAdapterPosition(child) else RecyclerView.NO_POSITION
-                    targetAid = items.getOrNull(pos)?.video?.aid ?: 0L
-                    if (targetAid > 0L) {
-                        handler.postDelayed(runnable, 450L)
-                    }
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (abs(e.x - downX) > touchSlop || abs(e.y - downY) > touchSlop) {
-                        handler.removeCallbacks(runnable)
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    handler.removeCallbacks(runnable)
-                    targetAid = 0L
-                }
-            }
-            return false
-        }
-
-        override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {}
-        override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {
-            if (disallowIntercept) handler.removeCallbacks(runnable)
-        }
     }
 
     private inner class FolderListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
@@ -1067,12 +1107,29 @@ class FavoritesPage(
             return object : RecyclerView.ViewHolder(view) {}
         }
 
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
+            if (payloads.contains(VideoCardView.PAYLOAD_SELECTION)) {
+                val item = items.getOrNull(position) ?: return
+                val isSelected = item.video.aid > 0L && item.video.aid in selectedAids
+                when (val v = holder.itemView) {
+                    is VideoCardView -> v.updateSelectionState(editingSelection, isSelected, animated = true)
+                    is PersonalVideoRow -> v.setEditingSelection(editingSelection, isSelected, animated = true)
+                }
+                return
+            }
+            super.onBindViewHolder(holder, position, payloads)
+        }
+
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val item = items[position]
             val aid = item.video.aid
             val isSelected = aid > 0L && aid in selectedAids
             if (holder.itemViewType == 1) {
-                (holder.itemView as VideoCardView).bind(
+                val card = holder.itemView as VideoCardView
+                if (expectedCoverW > 0 && expectedCoverH > 0) {
+                    card.setExpectedCoverSize(expectedCoverW, expectedCoverH)
+                }
+                card.bind(
                     item = item.video,
                     mode = VideoCardView.DisplayMode.PERSONAL,
                     editing = editingSelection,
@@ -1080,7 +1137,8 @@ class FavoritesPage(
                     onClick = { v ->
                         if (editingSelection) toggleAidSelected(v.aid) else onOpenVideo(v)
                     },
-                    onRemove = if (editingSelection) null else { _ -> confirmSingleRemove(item) },
+                    onRemove = null,
+                    onLongPress = { v -> enterSelectionMode(v.aid) },
                 )
             } else {
                 val metaParts = buildList {
@@ -1097,14 +1155,13 @@ class FavoritesPage(
                     progressSeconds = 0L,
                     durationSeconds = item.video.durationSeconds,
                     showProgress = false,
-                    primaryActionTitle = if (editingSelection) "" else "▶ 播放",
+                    primaryActionTitle = "",
                     editing = editingSelection,
                     selected = isSelected,
                     onRowClick = {
                         if (editingSelection) toggleAidSelected(aid) else onOpenVideo(item.video)
                     },
-                    onPrimaryAction = { onOpenVideo(item.video) },
-                    onRemove = { confirmSingleRemove(item) },
+                    onRemove = null,
                     onLongPress = { enterSelectionMode(aid) },
                 )
             }
