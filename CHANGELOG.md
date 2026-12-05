@@ -2,6 +2,30 @@
 
 All notable changes to BiliView are documented in this file.
 
+## [1.1.0] - 2026-12-05
+
+First public release of the native **Android client** (`minSdk 26` / `targetSdk 35`) sharing the zero-dependency Rust core with iPad.
+
+### Added
+- **Native Android client (`android/`, zero WebView / zero Jetpack Compose)**:
+  - Pure Kotlin `View` / `RecyclerView` / `Canvas` UI built atop Jetpack Media3 (`ExoPlayer`) direct fMP4 DASH streaming, `HardwareCodecProbe` (H.264/HEVC 4K60), 60fps `Choreographer` Canvas danmaku, BCC subtitles, videoshot scrubbing, loudness balance modes, and `AudioDetailPage` (`au<sid>`).
+  - Landscape/portrait adaptive layout with 4-edge 12-slot `BvGlassView` frosted Dock (subtle `1px` dividers, capsule shrink, edge peek, liquid-glass quick switch lens), dual-column Settings, and `PanelNavigationHost` right-pane inline stack (comment replies, blue keyword `SearchPage`, `UserSpacePage`, inline portrait video detail, and split-clipped right-swipe pop).
+  - Dual-account credential isolation (`BvKeyStore` backed by `AndroidKeyStore` AES-256-GCM) with `CommentAccountPopoverView` for per-message sender selection without interrupting playback or drafts.
+  - Custom token-styled components eliminating all legacy Android `AlertDialog` / `PopupMenu` / circular `TimePicker` widgets: `BvDialog`, `BvAnchoredMenu`, `BvSwitchView`, `BvSliderView`, `LoudnessInlineView`, and `BvInlineTimeWheelView` (inline dual-column snap wheel inside `ThemeSchedulePage`).
+- **Shared Rust core (`core/`) & Android build tooling (`tools/`)**:
+  - Added `core/src/blur.rs` (3-pass RGBA box blur + CDN WebP helpers), `core/src/dock.rs`, `core/src/qr.rs`, `core/src/router.rs`, Android DASH/HEVC codec capability negotiation (`dash.rs`, `player.rs`), Android log sanitization support (`diagnostics.rs`), and `.apk` asset resolution (`update.rs`).
+  - Added `tools/build_android.sh`, `tools/check_design_android.py`, and `tools/export_android_assets.py` with 16KB ELF page alignment for `arm64-v8a`.
+
+### Improved (Android UI & Playback Polish)
+- Streamlined `MePage` by promoting **设置** into the 2×2 quick-access card grid and removing duplicate bottom `个人主页` / `哔哩哔哩账号` / `关注动态` entries.
+- Unified Settings interactions: card-inline slide transitions for both `自动切换深浅` and `音量均衡`, reordered actionable options above grouped switches and read-only device info at the bottom, and inline expandable dual-column time wheels instead of full-screen modal pickers.
+- Refined `BackgroundSettingsPage`: renamed `遮罩浓度`, replaced system `SeekBar` with `BvSliderView` (clean neutral gray disabled state when solid background is active), fixed missing custom-photo thumbnail fallback, and removed the redundant bottom reset row.
+- Eliminated `HistoryPage` / `WatchLaterPage` / `FavoritesPage` scroll flicker via live `drawChild` clipping, kept `DynamicPage` category pills visible only at scroll top, prevented `SearchPage` fast-scroll cover overlap behind the header bar, removed all `"加载中"` overlays/skeleton flashes, and eliminated the landscape embedded video player right-edge 1px seam and corner aliasing via `AspectRatioVideoContainer` snapping and anti-aliased `VideoCornerMaskView`.
+
+### Compatibility
+- Verified on Huawei MatePad 10.4 (`BAH3-W09` / Android 10 API 29 / `arm64-v8a`) with `tools/check_design.py`, `tools/check_design_android.py`, 161 offline Rust unit tests (`cargo test --offline`), `./gradlew :app:testDebugUnitTest :app:lintDebug`, and `BILI_AUTOMATION=0 tools/build_android.sh release` cold-start smoke testing.
+- iOS (`ios/`) sources are unchanged in this release; iPad Pro 10.5 (`iOS 10.3.3`) continues on `v1.0.0`.
+
 ## [1.0.0] - 2026-12-03
 
 First public release on GitHub (`mobula6/BiliView`).

@@ -100,16 +100,29 @@ pub fn check_latest_release(current_version: &str, release_json: &str) -> Result
     let mut ipa_url = "";
     let mut ipa_name = "";
     let mut ipa_size: i64 = 0;
+    let mut apk_url = "";
+    let mut apk_name = "";
+    let mut apk_size: i64 = 0;
+    let mut apk_is_universal = false;
     if let Some(assets) = doc.get("assets").and_then(Json::as_array) {
         for asset in assets {
             let name = asset.str_at("name").trim();
-            if name.to_ascii_lowercase().ends_with(".ipa") {
-                let candidate = sanitize_github_url(asset.str_at("browser_download_url"));
-                if !candidate.is_empty() {
-                    ipa_url = candidate;
-                    ipa_name = name;
-                    ipa_size = asset.i64_at("size").max(0);
-                    break;
+            let lower = name.to_ascii_lowercase();
+            let candidate = sanitize_github_url(asset.str_at("browser_download_url"));
+            if candidate.is_empty() {
+                continue;
+            }
+            if ipa_url.is_empty() && lower.ends_with(".ipa") {
+                ipa_url = candidate;
+                ipa_name = name;
+                ipa_size = asset.i64_at("size").max(0);
+            } else if lower.ends_with(".apk") {
+                let is_uni = lower.contains("universal");
+                if apk_url.is_empty() || (is_uni && !apk_is_universal) {
+                    apk_url = candidate;
+                    apk_name = name;
+                    apk_size = asset.i64_at("size").max(0);
+                    apk_is_universal = is_uni;
                 }
             }
         }
@@ -122,7 +135,7 @@ pub fn check_latest_release(current_version: &str, release_json: &str) -> Result
     let latest_version = latest.map(Semver::normalized).unwrap_or_default();
 
     Ok(format!(
-        "{{\"has_update\":{},\"current_version\":{},\"latest_version\":{},\"tag_name\":{},\"title\":{},\"notes\":{},\"html_url\":{},\"ipa_url\":{},\"ipa_name\":{},\"ipa_size\":{},\"published_at\":{}}}",
+        "{{\"has_update\":{},\"current_version\":{},\"latest_version\":{},\"tag_name\":{},\"title\":{},\"notes\":{},\"html_url\":{},\"ipa_url\":{},\"ipa_name\":{},\"ipa_size\":{},\"apk_url\":{},\"apk_name\":{},\"apk_size\":{},\"published_at\":{}}}",
         has_update,
         json::quote(&current.normalized()),
         json::quote(&latest_version),
@@ -133,6 +146,9 @@ pub fn check_latest_release(current_version: &str, release_json: &str) -> Result
         json::quote(ipa_url),
         json::quote(ipa_name),
         ipa_size,
+        json::quote(apk_url),
+        json::quote(apk_name),
+        apk_size,
         json::quote(published_at),
     ))
 }
@@ -164,6 +180,27 @@ mod tests {
         assert_eq!(parsed.str_at("ipa_name"), "BiliView-0.9.37-iOS10.3.3.ipa");
         assert_eq!(parsed.i64_at("ipa_size"), 5242880);
         assert!(parsed.str_at("ipa_url").starts_with("https://github.com/"));
+        assert_eq!(parsed.str_at("apk_url"), "");
+    }
+
+    #[test]
+    fn detects_universal_apk_alongside_ipa() {
+        let payload = r#"{
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/example/BiliView/releases/tag/v1.1.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "BiliView-1.1.0-iOS10.3.3.ipa", "browser_download_url": "https://github.com/example/BiliView/releases/download/v1.1.0/BiliView-1.1.0-iOS10.3.3.ipa", "size": 3400000},
+                {"name": "BiliView-1.1.0-android-arm64-v8a.apk", "browser_download_url": "https://github.com/example/BiliView/releases/download/v1.1.0/BiliView-1.1.0-android-arm64-v8a.apk", "size": 5000000},
+                {"name": "BiliView-1.1.0-android-universal.apk", "browser_download_url": "https://github.com/example/BiliView/releases/download/v1.1.0/BiliView-1.1.0-android-universal.apk", "size": 8000000}
+            ]
+        }"#;
+        let parsed = json::parse(&check_latest_release("1.0.0", payload).unwrap()).unwrap();
+        assert!(parsed.bool_at("has_update"));
+        assert_eq!(parsed.str_at("ipa_name"), "BiliView-1.1.0-iOS10.3.3.ipa");
+        assert_eq!(parsed.str_at("apk_name"), "BiliView-1.1.0-android-universal.apk");
+        assert_eq!(parsed.i64_at("apk_size"), 8000000);
     }
 
     #[test]

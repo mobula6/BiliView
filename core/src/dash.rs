@@ -232,12 +232,79 @@ fn parse_track(node: &Json) -> Option<Track> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodecCaps {
+    pub allow_hevc: bool,
+    pub allow_av1: bool,
+    pub max_height: i32,
+    pub max_fps: i32,
+}
+
+impl Default for CodecCaps {
+    fn default() -> Self {
+        // Exact iOS 10.3.3 hardware baseline: AVC only, up to 4K60.
+        Self {
+            allow_hevc: false,
+            allow_av1: false,
+            max_height: 2160,
+            max_fps: 61,
+        }
+    }
+}
+
 fn is_avc(track: &Track) -> bool {
     track.codecid == 7 || track.codec.to_ascii_lowercase().starts_with("avc1")
 }
 
+fn is_hevc(track: &Track) -> bool {
+    let lower = track.codec.to_ascii_lowercase();
+    track.codecid == 12 || lower.starts_with("hev1") || lower.starts_with("hvc1")
+}
+
+fn is_av1(track: &Track) -> bool {
+    track.codecid == 13 || track.codec.to_ascii_lowercase().starts_with("av01")
+}
+
 fn is_aac(track: &Track) -> bool {
     track.codec.to_ascii_lowercase().starts_with("mp4a")
+}
+
+fn codec_preference_rank(track: &Track, caps: CodecCaps) -> i32 {
+    if is_avc(track) {
+        1
+    } else if caps.allow_hevc && is_hevc(track) {
+        2
+    } else if caps.allow_av1 && is_av1(track) {
+        3
+    } else {
+        0
+    }
+}
+
+fn is_track_supported(track: &Track, caps: CodecCaps) -> bool {
+    let codec_ok = is_avc(track)
+        || (caps.allow_hevc && is_hevc(track))
+        || (caps.allow_av1 && is_av1(track));
+    if !codec_ok {
+        return false;
+    }
+    if caps.max_height > 0 {
+        let short_side = track.width.min(track.height);
+        if short_side > caps.max_height {
+            return false;
+        }
+    }
+    if caps.max_fps > 0 {
+        if let Some(fps) = parse_frame_rate(&track.frame_rate) {
+            if fps > caps.max_fps as f64 + 1.0 {
+                return false;
+            }
+        }
+    }
+    if caps == CodecCaps::default() {
+        return track.id < 120 || is_decodable_4k(track);
+    }
+    true
 }
 
 fn h264_level(track: &Track) -> Option<i32> {
@@ -282,13 +349,10 @@ fn is_decodable_4k(track: &Track) -> bool {
     fps > 0.0 && fps <= 61.0 && level > 0 && level <= 52
 }
 
-fn choose_video(videos: &[Track], requested_qn: i32) -> Option<Track> {
-    // Hardware probe on iPad7,3 / iOS 10.3.3 confirms HEVC (-12906 / -11848) and
-    // AV1 have no VideoToolbox decoder; keep AVC strictly enforced.
+fn choose_video(videos: &[Track], requested_qn: i32, caps: CodecCaps) -> Option<Track> {
     let mut candidates: Vec<&Track> = videos
         .iter()
-        .filter(|track| is_avc(track))
-        .filter(|track| track.id < 120 || is_decodable_4k(track))
+        .filter(|track| is_track_supported(track, caps))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -297,7 +361,7 @@ fn choose_video(videos: &[Track], requested_qn: i32) -> Option<Track> {
     if has_hd {
         candidates.retain(|track| track.id >= 64);
     }
-    candidates.sort_by_key(|track| (track.id, track.bandwidth));
+    candidates.sort_by_key(|track| (track.id, codec_preference_rank(track, caps), track.bandwidth));
     let requested = if requested_qn <= 0 {
         i32::MAX
     } else {
@@ -341,18 +405,18 @@ fn choose_audio(audios: &[Track]) -> Option<Track> {
     candidates.last().map(|track| (*track).clone())
 }
 
-/// Quality rows must come from real AVC tracks, not from the requested qn or
-/// the server's preference list. Bilibili exposes both 112 (1080P+) and 116
+/// Quality rows must come from real supported tracks, not from the requested qn
+/// or the server's preference list. Bilibili exposes both 112 (1080P+) and 116
 /// (1080P60); we merge them into a single high-1080P row and omit 360P/480P
 /// whenever any >=720P track is present.
-fn accept_quality(data: &Json, videos: &[Track]) -> Vec<i32> {
+fn accept_quality(data: &Json, videos: &[Track], caps: CodecCaps) -> Vec<i32> {
     let mut raw: Vec<i32> = videos
         .iter()
-        .filter(|track| is_avc(track) && (track.id < 120 || is_decodable_4k(track)))
+        .filter(|track| is_track_supported(track, caps))
         .map(|track| track.id)
         .filter(|id| *id > 0 && !quality_label(*id).is_empty())
         .collect();
-    if raw.is_empty() && !videos.iter().any(is_avc) {
+    if raw.is_empty() && !videos.iter().any(|track| is_track_supported(track, caps)) {
         if let Some(items) = data.get("accept_quality").and_then(Json::as_array) {
             for item in items {
                 if let Some(qn) = item.as_i64() {
@@ -367,10 +431,21 @@ fn accept_quality(data: &Json, videos: &[Track]) -> Vec<i32> {
     filter_accept_quality(&raw)
 }
 
-/// Parse `data` (the object inside a successful playurl response). Returns a
-/// selection that is not playable until `parse_sidx` fills the active tracks.
-/// Silent uploads have `dash.audio == null` or `[]`, which yields `audio: None`.
+/// Parse `data` (the object inside a successful playurl response) with default
+/// iOS hardware baseline capabilities.
+#[allow(dead_code)]
 pub fn parse_dash(data: &Json, requested_qn: i32) -> Result<DashSelection, String> {
+    parse_dash_with_caps(data, requested_qn, CodecCaps::default())
+}
+
+/// Parse `data` (the object inside a successful playurl response) using explicit
+/// device codec capabilities. Returns a selection whose byte ranges are ready
+/// immediately for native DASH engines or await `parse_sidx` for HLS adapters.
+pub fn parse_dash_with_caps(
+    data: &Json,
+    requested_qn: i32,
+    caps: CodecCaps,
+) -> Result<DashSelection, String> {
     let dash = data
         .get("dash")
         .filter(|node| matches!(node, Json::Obj(_)))
@@ -388,7 +463,8 @@ pub fn parse_dash(data: &Json, requested_qn: i32) -> Result<DashSelection, Strin
     if videos.is_empty() {
         return Err("当前视频没有可用的视频流".to_string());
     }
-    let video = choose_video(&videos, requested_qn).ok_or_else(|| "当前设备不支持该视频编码".to_string())?;
+    let video = choose_video(&videos, requested_qn, caps)
+        .ok_or_else(|| "当前设备不支持该视频编码".to_string())?;
     let audio = if audios.is_empty() {
         None
     } else {
@@ -403,7 +479,7 @@ pub fn parse_dash(data: &Json, requested_qn: i32) -> Result<DashSelection, Strin
         }
     };
     let quality = video.id;
-    let mut accept = accept_quality(data, &videos);
+    let mut accept = accept_quality(data, &videos, caps);
     if quality == 112 {
         for qn in &mut accept {
             if *qn == 116 {
@@ -859,5 +935,48 @@ mod tests {
         let sel = parse_dash(&json::parse(vertical).unwrap(), 80).unwrap();
         assert_eq!(sel.quality, 80);
         assert!(sel.audio.is_none());
+    }
+
+    #[test]
+    fn android_legacy_caps_filter_4k_60fps_and_hevc() {
+        let body = r#"{
+          "quality":80,
+          "accept_quality":[120,116,80],
+          "timelength":100000,
+          "dash":{
+            "duration":100,
+            "video":[
+              {"id":120,"codecid":12,"codecs":"hvc1.1.6.L150.90","width":3840,"height":2160,"frameRate":"60.000","bandwidth":12000000,
+               "base_url":"https://upos.example/hevc4k.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":116,"codecid":7,"codecs":"avc1.640032","width":1920,"height":1080,"frameRate":"60.000","bandwidth":8000000,
+               "base_url":"https://upos.example/avc116.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+              {"id":80,"codecid":7,"codecs":"avc1.640028","width":1920,"height":1080,"frameRate":"30.000","bandwidth":2800000,
+               "base_url":"https://upos.example/avc80.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}
+            ],
+            "audio":[{"id":30232,"codecs":"mp4a.40.2","bandwidth":93079,
+              "base_url":"https://upos.example/a.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}]
+          }
+        }"#;
+        let legacy_caps = CodecCaps {
+            allow_hevc: false,
+            allow_av1: false,
+            max_height: 1080,
+            max_fps: 30,
+        };
+        let legacy_sel = parse_dash_with_caps(&json::parse(body).unwrap(), 120, legacy_caps).unwrap();
+        assert_eq!(legacy_sel.quality, 80);
+        assert_eq!(legacy_sel.video.codecid, 7);
+        assert_eq!(legacy_sel.accept_quality, vec![80]);
+
+        let modern_caps = CodecCaps {
+            allow_hevc: true,
+            allow_av1: false,
+            max_height: 2160,
+            max_fps: 60,
+        };
+        let modern_sel = parse_dash_with_caps(&json::parse(body).unwrap(), 120, modern_caps).unwrap();
+        assert_eq!(modern_sel.quality, 120);
+        assert_eq!(modern_sel.video.codecid, 12);
+        assert_eq!(modern_sel.accept_quality, vec![120, 116, 80]);
     }
 }

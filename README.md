@@ -4,11 +4,12 @@
 
 # BiliView
 
-用 Rust 和 Objective-C / UIKit 编写的第三方 iPad 哔哩哔哩客户端，面向 iOS 10.3.3 及更高版本，不使用 WebView。
+基于共享零依赖 Rust 核心的第三方哔哩哔哩客户端（iPad：Objective-C / UIKit 面向 iOS 10.3.3+；Android：Kotlin / 纯 View & Canvas 面向 Android 8.0+），不使用 WebView 与 Jetpack Compose。
 
 [![Release](https://img.shields.io/github/v/release/mobula6/BiliView?style=flat-square&color=FB7299)](https://github.com/mobula6/BiliView/releases)
 [![License](https://img.shields.io/badge/License-MIT-34C759?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/iPadOS%20%2F%20iOS-10.3.3%2B%20(arm64)-007AFF?style=flat-square)](#兼容性)
+[![iPadOS / iOS](https://img.shields.io/badge/iPadOS%20%2F%20iOS-10.3.3%2B%20(arm64)-007AFF?style=flat-square)](#兼容性)
+[![Android](https://img.shields.io/badge/Android-8.0%2B%20(minSdk%2026)-3DDC84?style=flat-square)](#兼容性)
 
 </div>
 
@@ -61,15 +62,25 @@
 
 ## 安装
 
-从 [Releases](https://github.com/mobula6/BiliView/releases) 下载最新版本的 `BiliView-<version>-iOS10.3.3.ipa` 与 `SHA256SUMS.txt`，安装前可校验文件完整性：
+从 [Releases](https://github.com/mobula6/BiliView/releases) 下载对应平台的安装包与 `SHA256SUMS.txt`，安装前可校验文件完整性：
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
-越狱或 TrollStore 环境直接导入 `.ipa` 即可安装；使用 AltStore、Sideloadly 或个人证书重签时，客户端不硬编码特定团队的 `kSecAttrAccessGroup`，覆盖安装可保留现有登录与设置（Bundle ID 为 `com.dsh.bilinative`）。
+### iPad / iOS 10.3.3+（IPA）
+
+- 下载 [v1.0.0](https://github.com/mobula6/BiliView/releases/tag/v1.0.0) 中的 `BiliView-<version>-iOS10.3.3.ipa`。
+- 越狱或 TrollStore 环境直接导入 `.ipa` 即可安装；使用 AltStore、Sideloadly 或个人证书重签时，客户端不硬编码特定团队的 `kSecAttrAccessGroup`，覆盖安装可保留现有登录与设置（Bundle ID 为 `com.dsh.bilinative`）。
+
+### Android 8.0+（APK）
+
+- 推荐现代手机与平板下载 `BiliView-<version>-android-release-arm64-v8a.apk`，不确定设备架构时可下载通用包 `BiliView-<version>-android-release-universal.apk`（含 `arm64-v8a` 与 `armeabi-v7a`）。
+- 凭据使用 `AndroidKeyStore` AES-256-GCM 加密存储；官方预构建包使用测试签名，支持覆盖升级或使用自有密钥重签/源码签名编译。
 
 ## 从源码构建
+
+### iPad / iOS 10.3.3
 
 项目不依赖 Xcode 工程文件，本地需准备 macOS Command Line Tools（`clang`、`ldid`、`zip`）、`iPhoneOS10.3.sdk` 与 Rust `aarch64-apple-ios` 工具链：
 
@@ -80,12 +91,24 @@ export IOS10_SDK="/path/to/iPhoneOS10.3.sdk"
 BILI_AUTOMATION=0 tools/build.sh
 ```
 
-生成的安装包与校验文件位于 `artifacts/BiliView-<version>-iOS10.3.3.ipa` 和 `artifacts/SHA256SUMS.txt`。基于 Fork 分发时可通过 `BILI_GITHUB_REPO="<owner>/BiliView"` 修改应用内更新检查的仓库地址；对外分发构建请保持 `BILI_AUTOMATION=0` 以编译期关闭测试路径。
+生成的安装包与校验文件位于 `artifacts/BiliView-<version>-iOS10.3.3.ipa` 和 `artifacts/SHA256SUMS.txt`。
+
+### Android（minSdk 26）
+
+需配置 Android SDK + NDK（`27.3.13750724`）及 Rust `aarch64-linux-android` / `armv7-linux-androideabi` 目标，详细说明见 [android/README.md](android/README.md)：
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi
+BILI_AUTOMATION=0 tools/build_android.sh release
+```
+
+基于 Fork 分发时可通过 `BILI_GITHUB_REPO="<owner>/BiliView"` 修改应用内更新检查的仓库地址；对外分发构建请保持 `BILI_AUTOMATION=0` 以编译期关闭测试路径。
 
 本地静态检查、Rust 单测与精简源码归档命令如下：
 
 ```sh
 python3 tools/check_design.py
+python3 tools/check_design_android.py
 cd core && cargo test --offline && cd ..
 bash tools/package_github_release.sh
 ```
@@ -94,8 +117,10 @@ bash tools/package_github_release.sh
 
 | 设备与系统 | 状态 | 说明 |
 |---|---|---|
-| iPad Pro 10.5 (`iPad7,3`) / iOS 10.3.3 (`arm64`) | 已实机验证 | 主力开发与测试设备，浏览、播放、弹幕、双账号 UI 路径与打包流程均已实测 |
+| iPad Pro 10.5 (`iPad7,3`) / iOS 10.3.3 (`arm64`) | 已实机验证 | 主力 iPad 开发与测试设备，浏览、播放、弹幕、双账号 UI 路径与打包流程均已实测 |
+| Huawei MatePad 10.4 (`BAH3-W09`) / Android 10 (API 29) | 已实机验证 | 主力 Android 平板验证设备，横竖屏自适应、Media3 DASH 4K/HDR、60fps 弹幕、四边 Dock 与双账号 UI 均已实测 |
 | 其他 iOS 10.3.x 至 iPadOS 18+ (`arm64` iPad) | 待社区验证 | 基于 `iPhoneOS10.3.sdk` 公开 API 编译，未在其他机型与高版本系统逐项实测 |
+| 其他 Android 8.0 – Android 16 手机与平板 | 待社区验证 | 基于纯 Android `View` / `Canvas` 与 Media3 构建（含 16KB 页对齐），更多机型有待社区反馈 |
 
 关于模块边界、设计规范以及尚未实网验证的项目边界，请参阅 [架构说明](docs/ARCHITECTURE.md)、[设计规范](docs/DESIGN.md) 和 [已知问题及验证边界](docs/KNOWN_ISSUES.md)。
 

@@ -1,0 +1,921 @@
+package com.dsh.bilinative.ui.comment
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextPaint
+import android.text.TextUtils
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
+import android.text.style.ImageSpan
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.content.ContextCompat
+import com.dsh.bilinative.R
+import com.dsh.bilinative.core.AccountSession
+import com.dsh.bilinative.core.CommentAtTarget
+import com.dsh.bilinative.core.CommentEmote
+import com.dsh.bilinative.core.CommentItem
+import com.dsh.bilinative.core.CommentJumpUrl
+import com.dsh.bilinative.net.BvImageDisposable
+import com.dsh.bilinative.net.BvImageLoader
+import com.dsh.bilinative.theme.BvTheme
+import com.dsh.bilinative.theme.BvTheme.ColorRole
+import com.dsh.bilinative.theme.BvTheme.TextRole
+import com.dsh.bilinative.ui.common.BvAnchoredMenu
+import com.dsh.bilinative.ui.common.BvComponents
+import com.dsh.bilinative.ui.common.BvMenuItem
+
+/**
+ * 1:1 iPad `BNCommentCell` matching `player_detail.jpg`:
+ * - Avatar + bottom-right VIP badge + inline author name / LV0-LV6⚡ / UP / 置顶
+ * - Relative date directly beneath author row (matching official Bilibili / iPad 0.9.6+)
+ * - 6-line collapsible body with full-width 展开/收起, jump_urls links, and search-keyword magnifying glass
+ * - Left-aligned 4-icon action bar (`👍 count`, `👎`, `💬`, `•••` copy/delete menu)
+ * - Up to 3 reply previews with clickable `@user` & preview box open-replies
+ */
+class CommentItemView(
+    context: Context,
+    private val isReplyDetailRow: Boolean = false,
+) : LinearLayout(context) {
+
+    private val avatarBox = FrameLayout(context)
+    private val avatarView = ImageView(context)
+    private val avatarRing = View(context)
+    private val vipBadge = ImageView(context)
+    private val rightCol = LinearLayout(context)
+    private val authorRow = LinearLayout(context)
+    private val nameView = TextView(context)
+    private val levelBadge = ImageView(context)
+    private val upBadge = ImageView(context)
+    private val topBadge = ImageView(context)
+    private val timeView = TextView(context)
+    private val bodyView = TextView(context)
+    private val expandToggle = TextView(context)
+    private val picsRow = LinearLayout(context)
+    private val actionsRow = LinearLayout(context)
+    private val likeBtn = LinearLayout(context)
+    private val likeIcon = BvComponents.createIconView(context, R.drawable.ic_thumb_up_20, 20, ColorRole.CommentAux)
+    private val likeCountView = TextView(context)
+    private val hateIcon = BvComponents.createIconView(context, R.drawable.ic_thumb_down_20, 20, ColorRole.CommentAux)
+    private val replyIcon = BvComponents.createIconView(context, R.drawable.ic_comment_20, 20, ColorRole.CommentAux)
+    private val moreIcon = BvComponents.createIconView(context, R.drawable.ic_dots_20, 20, ColorRole.CommentAux)
+    private val upLikedPill = TextView(context)
+    private val previewBox = LinearLayout(context)
+    private val previewRows = List(3) {
+        TextView(context).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            highlightColor = Color.TRANSPARENT
+            visibility = GONE
+        }
+    }
+    private val previewMoreRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = GONE
+    }
+    private val previewMoreText = TextView(context)
+    private val previewMoreChevron = BvComponents.createIconView(context, R.drawable.ic_chevron_right_16, 12, ColorRole.ReplyLink)
+    private val divider = View(context)
+
+    private val avatarRingBg = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.TRANSPARENT)
+    }
+    private val upLikedPillBg = GradientDrawable()
+    private val previewBoxBg = GradientDrawable()
+
+    private var boundItem: CommentItem? = null
+    private var avatarDisposable: BvImageDisposable? = null
+    private var boundAvatarUrl: String = ""
+    private val picDisposables = ArrayList<BvImageDisposable?>()
+    private var boundPicUrls: List<String> = emptyList()
+    private val emojiDisposables = ArrayList<BvImageDisposable>()
+    private var expanded = false
+    private var insideSurfaceCard = false
+    private var darkGlassOverride = false
+    private var isHighlighted = false
+    private var onOpenReplies: ((CommentItem, Long) -> Unit)? = null
+    private var onClickSearchWord: ((String) -> Unit)? = null
+    private var onClickJumpUrl: ((String) -> Unit)? = null
+    private var onClickImages: ((List<String>, Int) -> Unit)? = null
+    private var onAuthorTap: ((Long) -> Unit)? = null
+    private var onLikeTap: ((CommentItem) -> Unit)? = null
+    private var onHateTap: ((CommentItem) -> Unit)? = null
+    private var onReplyTap: ((CommentItem) -> Unit)? = null
+    private var onDeleteTap: ((CommentItem) -> Unit)? = null
+
+    init {
+        orientation = VERTICAL
+        setPadding(BvTheme.dp(18), BvTheme.dp(12), BvTheme.dp(18), 0)
+
+        val mainRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+        }
+
+        avatarView.scaleType = ImageView.ScaleType.CENTER_CROP
+        avatarBox.addView(avatarView, FrameLayout.LayoutParams(BvTheme.dp(40), BvTheme.dp(40), Gravity.TOP or Gravity.START))
+        avatarBox.addView(avatarRing, FrameLayout.LayoutParams(BvTheme.dp(40), BvTheme.dp(40), Gravity.TOP or Gravity.START))
+        vipBadge.apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = GONE
+        }
+        avatarBox.addView(vipBadge, FrameLayout.LayoutParams(BvTheme.dp(14), BvTheme.dp(14), Gravity.BOTTOM or Gravity.END))
+        mainRow.addView(avatarBox, LayoutParams(BvTheme.dp(42), BvTheme.dp(42)).apply {
+            marginEnd = BvTheme.dp(10)
+        })
+
+        rightCol.orientation = VERTICAL
+        authorRow.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        nameView.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        authorRow.addView(nameView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = BvTheme.dp(6)
+        })
+        levelBadge.scaleType = ImageView.ScaleType.FIT_CENTER
+        authorRow.addView(levelBadge, LayoutParams(BvTheme.dp(22), BvTheme.dp(14)).apply {
+            marginEnd = BvTheme.dp(4)
+        })
+        upBadge.setImageResource(R.drawable.ic_badge_comment_up)
+        upBadge.scaleType = ImageView.ScaleType.FIT_CENTER
+        authorRow.addView(upBadge, LayoutParams(BvTheme.dp(22), BvTheme.dp(14)).apply {
+            marginEnd = BvTheme.dp(4)
+        })
+        topBadge.setImageResource(R.drawable.ic_badge_comment_top)
+        topBadge.scaleType = ImageView.ScaleType.FIT_CENTER
+        authorRow.addView(topBadge, LayoutParams(BvTheme.dp(28), BvTheme.dp(14)))
+        rightCol.addView(authorRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // Timestamp directly below author row matching player_detail.jpg
+        timeView.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        rightCol.addView(timeView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = BvTheme.dp(1)
+            bottomMargin = BvTheme.dp(5)
+        })
+
+        bodyView.apply {
+            movementMethod = LinkMovementMethod.getInstance()
+            highlightColor = BvTheme.color(ColorRole.AccentSoft)
+        }
+        rightCol.addView(bodyView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        expandToggle.apply {
+            text = "展开"
+            visibility = GONE
+            setPadding(0, BvTheme.dp(4), BvTheme.dp(12), BvTheme.dp(4))
+            setOnClickListener {
+                expanded = !expanded
+                bodyView.maxLines = if (expanded) Int.MAX_VALUE else 6
+                text = if (expanded) "收起" else "展开"
+            }
+        }
+        rightCol.addView(expandToggle, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        picsRow.apply {
+            orientation = HORIZONTAL
+            visibility = GONE
+        }
+        rightCol.addView(picsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = BvTheme.dp(6)
+        })
+
+        // Left-aligned 4-icon action bar matching player_detail.jpg
+        actionsRow.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        likeBtn.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, BvTheme.dp(4), BvTheme.dp(4), BvTheme.dp(4))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { boundItem?.let { item -> onLikeTap?.invoke(item) } }
+        }
+        likeBtn.addView(likeIcon, LayoutParams(BvTheme.dp(20), BvTheme.dp(20)).apply {
+            marginEnd = BvTheme.dp(4)
+        })
+        likeBtn.addView(likeCountView)
+        actionsRow.addView(likeBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = BvTheme.dp(16)
+        })
+
+        hateIcon.apply {
+            setPadding(BvTheme.dp(2), BvTheme.dp(4), BvTheme.dp(2), BvTheme.dp(4))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { boundItem?.let { item -> onHateTap?.invoke(item) } }
+        }
+        actionsRow.addView(hateIcon, LayoutParams(BvTheme.dp(24), BvTheme.dp(28)).apply {
+            marginEnd = BvTheme.dp(18)
+        })
+
+        replyIcon.apply {
+            setPadding(BvTheme.dp(2), BvTheme.dp(4), BvTheme.dp(2), BvTheme.dp(4))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { boundItem?.let { item -> onReplyTap?.invoke(item) } }
+        }
+        actionsRow.addView(replyIcon, LayoutParams(BvTheme.dp(24), BvTheme.dp(28)).apply {
+            marginEnd = BvTheme.dp(18)
+        })
+
+        moreIcon.apply {
+            setPadding(BvTheme.dp(2), BvTheme.dp(4), BvTheme.dp(2), BvTheme.dp(4))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { boundItem?.let { showMorePopup(it) } }
+        }
+        actionsRow.addView(moreIcon, LayoutParams(BvTheme.dp(24), BvTheme.dp(28)))
+
+        rightCol.addView(actionsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = BvTheme.dp(5)
+        })
+
+        // Restrict author click hitbox strictly to avatar and nickname
+        avatarView.setOnClickListener { boundItem?.let { item -> if (item.mid > 0L) onAuthorTap?.invoke(item.mid) } }
+        nameView.setOnClickListener { boundItem?.let { item -> if (item.mid > 0L) onAuthorTap?.invoke(item.mid) } }
+
+        upLikedPill.apply {
+            text = "UP主觉得很赞"
+            visibility = GONE
+            setPadding(BvTheme.dp(7), BvTheme.dp(2), BvTheme.dp(7), BvTheme.dp(2))
+        }
+        rightCol.addView(upLikedPill, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = BvTheme.dp(4)
+        })
+
+        previewBox.apply {
+            orientation = VERTICAL
+            visibility = GONE
+            setPadding(BvTheme.dp(12), BvTheme.dp(10), BvTheme.dp(12), BvTheme.dp(8))
+            for (tv in previewRows) {
+                addView(tv, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            }
+            previewMoreRow.apply {
+                minimumHeight = BvTheme.dp(22)
+                setPadding(0, BvTheme.dp(2), 0, 0)
+            }
+            previewMoreRow.addView(previewMoreText)
+            previewMoreRow.addView(previewMoreChevron, LayoutParams(BvTheme.dp(12), BvTheme.dp(12)).apply {
+                marginStart = BvTheme.dp(2)
+            })
+            addView(previewMoreRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = BvTheme.dp(4)
+            })
+        }
+        rightCol.addView(previewBox, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = BvTheme.dp(8)
+        })
+
+        mainRow.addView(rightCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(mainRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(divider, LayoutParams(LayoutParams.MATCH_PARENT, 1).apply {
+            topMargin = BvTheme.dp(12)
+        })
+
+        applyTheme()
+    }
+
+    private fun showMorePopup(item: CommentItem) {
+        val items = ArrayList<BvMenuItem>(2)
+        items.add(
+            BvMenuItem("复制评论") {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Bilibili Comment", item.message))
+                BvComponents.showToast(this, "已复制评论")
+            },
+        )
+        if (AccountSession.slotForMid(item.mid) >= 0) {
+            items.add(
+                BvMenuItem("删除评论", destructive = true) {
+                    onDeleteTap?.invoke(item)
+                },
+            )
+        }
+        BvAnchoredMenu.show(moreIcon, items, widthDp = 136, darkOverride = darkGlassOverride)
+    }
+
+    private fun disposeEmojiRequests() {
+        for (d in emojiDisposables) {
+            d.dispose()
+        }
+        emojiDisposables.clear()
+    }
+
+    private fun disposeAllImageRequests() {
+        avatarDisposable?.dispose()
+        avatarDisposable = null
+        boundAvatarUrl = ""
+        for (d in picDisposables) {
+            d?.dispose()
+        }
+        picDisposables.clear()
+        boundPicUrls = emptyList()
+        disposeEmojiRequests()
+    }
+
+    private fun effectiveDark(): Boolean = BvTheme.isDark || darkGlassOverride
+
+    private fun picSkeletonDrawable(): GradientDrawable =
+        BvComponents.roundedBg(ColorRole.Skeleton, BvTheme.Radius.CONTROL, darkOverride = darkGlassOverride)
+
+    private fun isMissingPicAt(idx: Int): Boolean {
+        val iv = picsRow.getChildAt(idx) as? ImageView ?: return true
+        val dr = iv.drawable ?: return true
+        return dr is GradientDrawable
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val item = boundItem ?: return
+        if (avatarView.drawable == null && item.avatar.isNotBlank() && avatarDisposable == null) {
+            boundAvatarUrl = item.avatar
+            avatarDisposable = BvImageLoader.loadAvatar(avatarView, item.avatar)
+        }
+        val expectedPics = item.pictures.take(3)
+        if (expectedPics.isNotEmpty()) {
+            val needRebuild = picsRow.childCount != expectedPics.size || boundPicUrls != expectedPics.map { it.url }
+            if (needRebuild) {
+                bindPictures(item, reloadMissingOnly = false)
+            } else {
+                val hasMissing = expectedPics.indices.any { idx ->
+                    isMissingPicAt(idx) && picDisposables.getOrNull(idx) == null
+                }
+                if (hasMissing) {
+                    bindPictures(item, reloadMissingOnly = true)
+                }
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        if (avatarView.drawable == null) {
+            avatarDisposable?.dispose()
+            avatarDisposable = null
+            boundAvatarUrl = ""
+        }
+        for (idx in 0 until picDisposables.size) {
+            if (isMissingPicAt(idx)) {
+                picDisposables[idx]?.dispose()
+                picDisposables[idx] = null
+            }
+        }
+        disposeEmojiRequests()
+        super.onDetachedFromWindow()
+    }
+
+    private fun bindPictures(item: CommentItem, reloadMissingOnly: Boolean) {
+        val nextPics = item.pictures.take(3)
+        val nextPicUrls = nextPics.map { it.url }
+        val allUrls = item.pictures.map { it.url }
+        val thumbPx = BvTheme.dp(82)
+        val radPx = BvTheme.dpF(BvTheme.Radius.CONTROL)
+
+        if (reloadMissingOnly && picsRow.childCount == nextPics.size && boundPicUrls == nextPicUrls) {
+            for (idx in nextPics.indices) {
+                val iv = picsRow.getChildAt(idx) as? ImageView ?: continue
+                iv.setOnClickListener { onClickImages?.invoke(allUrls, idx) }
+                if (isMissingPicAt(idx) && picDisposables.getOrNull(idx) == null) {
+                    val disp = BvImageLoader.loadCommentThumb(
+                        imageView = iv,
+                        rawUrl = nextPics[idx].url,
+                        thumbPx = thumbPx,
+                        cornerRadiusPx = radPx,
+                        placeholder = picSkeletonDrawable(),
+                    )
+                    while (picDisposables.size <= idx) picDisposables.add(null)
+                    picDisposables[idx] = disp
+                }
+            }
+            return
+        }
+
+        for (d in picDisposables) d?.dispose()
+        picDisposables.clear()
+        boundPicUrls = nextPicUrls
+        picsRow.removeAllViews()
+        if (nextPics.isEmpty()) {
+            picsRow.visibility = GONE
+            return
+        }
+        picsRow.visibility = VISIBLE
+        nextPics.forEachIndexed { idx, pic ->
+            val iv = ImageView(context).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setOnClickListener { onClickImages?.invoke(allUrls, idx) }
+            }
+            val disp = BvImageLoader.loadCommentThumb(
+                imageView = iv,
+                rawUrl = pic.url,
+                thumbPx = thumbPx,
+                cornerRadiusPx = radPx,
+                placeholder = picSkeletonDrawable(),
+            )
+            picDisposables.add(disp)
+            picsRow.addView(iv, LayoutParams(thumbPx, thumbPx).apply {
+                marginEnd = BvTheme.dp(6)
+            })
+        }
+    }
+
+    fun bind(
+        item: CommentItem,
+        highlighted: Boolean = false,
+        onOpenReplies: (CommentItem, Long) -> Unit,
+        onClickSearchWord: (String) -> Unit,
+        onClickJumpUrl: ((String) -> Unit)? = null,
+        onClickImages: ((List<String>, Int) -> Unit)? = null,
+        onAuthorTap: ((Long) -> Unit)? = null,
+        onLikeTap: ((CommentItem) -> Unit)? = null,
+        onHateTap: ((CommentItem) -> Unit)? = null,
+        onReplyTap: ((CommentItem) -> Unit)? = null,
+        onDeleteTap: ((CommentItem) -> Unit)? = null,
+    ) {
+        disposeEmojiRequests()
+        boundItem = item
+        expanded = false
+        isHighlighted = highlighted
+        this.onOpenReplies = onOpenReplies
+        this.onClickSearchWord = onClickSearchWord
+        this.onClickJumpUrl = onClickJumpUrl
+        this.onClickImages = onClickImages
+        this.onAuthorTap = onAuthorTap
+        this.onLikeTap = onLikeTap
+        this.onHateTap = onHateTap
+        this.onReplyTap = onReplyTap
+        this.onDeleteTap = onDeleteTap
+
+        val nextAvatar = item.avatar
+        val keepAvatar = nextAvatar.isNotBlank() && nextAvatar == boundAvatarUrl && (avatarView.drawable != null || avatarDisposable != null)
+        if (!keepAvatar) {
+            avatarDisposable?.dispose()
+            avatarDisposable = null
+            boundAvatarUrl = nextAvatar
+            if (nextAvatar.isNotBlank()) {
+                avatarView.setImageDrawable(null)
+                avatarDisposable = BvImageLoader.loadAvatar(avatarView, nextAvatar)
+            } else {
+                avatarView.setImageDrawable(null)
+            }
+        }
+        if (item.isVip) {
+            vipBadge.visibility = VISIBLE
+            vipBadge.setImageResource(if (effectiveDark()) R.drawable.ic_badge_big_vip_dark else R.drawable.ic_badge_big_vip)
+        } else {
+            vipBadge.visibility = GONE
+        }
+
+        nameView.text = item.uname
+        BvTheme.applyText(
+            nameView,
+            TextRole.CommentName,
+            if (item.vipPinkName) ColorRole.VipPink else ColorRole.TextPrimary,
+            darkOverride = darkGlassOverride,
+        )
+
+        val levelDrawable = BvTheme.loadSoftenedLevelBadge(context, item.level, item.isSenior)
+        if (levelDrawable != null) {
+            levelBadge.visibility = VISIBLE
+            levelBadge.setImageDrawable(levelDrawable)
+        } else {
+            levelBadge.visibility = GONE
+        }
+        upBadge.visibility = if (item.isUp) VISIBLE else GONE
+        topBadge.visibility = if (item.isTop) VISIBLE else GONE
+
+        val relTime = BvComponents.formatRelativeCommentTime(item.ctime, item.timeText)
+        timeView.text = if (item.location.isNotBlank()) "$relTime · ${item.location}" else relTime
+
+        val rawText = if (isReplyDetailRow && item.replyToName.isNotBlank() && !item.message.startsWith("回复 @")) {
+            "回复 @${item.replyToName} : ${item.message}"
+        } else {
+            item.message
+        }
+        renderRichText(
+            target = bodyView,
+            text = rawText,
+            emojis = item.emojis,
+            jumpUrls = item.jumpUrls,
+            atTargets = item.atTargets,
+            rpid = item.rpid,
+            replyToName = item.replyToName,
+            replyToMid = item.replyToMid,
+        )
+
+        bodyView.maxLines = 6
+        bodyView.ellipsize = TextUtils.TruncateAt.END
+        expandToggle.visibility = if (rawText.length > 150 || rawText.count { it == '\n' } >= 5) VISIBLE else GONE
+        expandToggle.text = "展开"
+
+        // Pictures thumbnails clickable into ImageViewerOverlay
+        val nextPicUrls = item.pictures.take(3).map { it.url }
+        val keepPics = nextPicUrls.isNotEmpty() &&
+            nextPicUrls == boundPicUrls &&
+            picsRow.childCount == nextPicUrls.size &&
+            nextPicUrls.indices.all { idx -> !isMissingPicAt(idx) || picDisposables.getOrNull(idx) != null }
+        if (!keepPics) {
+            bindPictures(item, reloadMissingOnly = false)
+        } else {
+            val urls = item.pictures.map { it.url }
+            for (idx in 0 until picsRow.childCount) {
+                picsRow.getChildAt(idx)?.setOnClickListener { onClickImages?.invoke(urls, idx) }
+            }
+        }
+
+        likeCountView.text = if (item.likeCount > 0L) BvComponents.formatCount(item.likeCount) else ""
+        likeIcon.setImageResource(if (item.liked) R.drawable.ic_thumb_up_filled_20 else R.drawable.ic_thumb_up_20)
+        BvComponents.tintIcon(likeIcon, if (item.liked) ColorRole.Accent else ColorRole.CommentAux)
+        hateIcon.setImageResource(if (item.hated) R.drawable.ic_thumb_down_filled_20 else R.drawable.ic_thumb_down_20)
+        BvComponents.tintIcon(hateIcon, if (item.hated) ColorRole.Accent else ColorRole.CommentAux)
+        BvTheme.applyText(
+            likeCountView,
+            TextRole.CommentTime,
+            if (item.liked) ColorRole.AccentText else ColorRole.CommentAux,
+            monospacedDigits = true,
+        )
+        BvComponents.tintIcon(replyIcon, ColorRole.CommentAux)
+        BvComponents.tintIcon(moreIcon, ColorRole.CommentAux)
+
+        upLikedPill.visibility = if (item.upLiked) VISIBLE else GONE
+
+        if (!isReplyDetailRow && item.previews.isNotEmpty()) {
+            previewBox.visibility = VISIBLE
+            val shown = item.previews.take(3)
+            for (i in previewRows.indices) {
+                val tv = previewRows[i]
+                if (i < shown.size) {
+                    val prev = shown[i]
+                    tv.visibility = VISIBLE
+                    val replyTag = if (prev.replyToName.isNotBlank() && prev.replyToMid != item.mid) {
+                        " 回复 @${prev.replyToName}："
+                    } else {
+                        "："
+                    }
+                    val upMarker = if (prev.isUp) " [UP]" else ""
+                    val prefix = "${prev.uname}$upMarker$replyTag"
+                    val full = "$prefix${prev.message}"
+                    BvTheme.applyText(tv, TextRole.CommentPreview, ColorRole.TextSecondary, darkOverride = darkGlassOverride)
+                    renderRichText(
+                        target = tv,
+                        text = full,
+                        emojis = prev.emojis,
+                        jumpUrls = prev.jumpUrls,
+                        atTargets = prev.atTargets,
+                        rpid = item.rpid,
+                        replyToName = prev.replyToName,
+                        replyToMid = prev.replyToMid,
+                        previewAuthorEnd = prev.uname.length,
+                        previewHasUpBadge = prev.isUp,
+                        previewBodyStart = prefix.length,
+                    )
+                    tv.setOnClickListener { onOpenReplies(item, prev.rpid) }
+                    (tv.layoutParams as? LayoutParams)?.let { lp ->
+                        val wantBottom = if (i < shown.lastIndex) BvTheme.dp(4) else 0
+                        if (lp.bottomMargin != wantBottom) {
+                            lp.bottomMargin = wantBottom
+                            tv.layoutParams = lp
+                        }
+                    }
+                } else {
+                    tv.visibility = GONE
+                    tv.text = ""
+                }
+            }
+            if (item.replyCount > item.previews.size || item.subReplyEntryText.isNotBlank()) {
+                val rawMore = item.subReplyEntryText.ifBlank { "共${item.replyCount}条回复" }
+                val cleanMore = rawMore.trimEnd(' ', '>', '›')
+                previewMoreText.text = cleanMore
+                BvTheme.applyText(previewMoreText, TextRole.CommentMeta, ColorRole.ReplyLink)
+                BvComponents.tintIcon(previewMoreChevron, ColorRole.ReplyLink)
+                previewMoreRow.visibility = VISIBLE
+                (previewMoreRow.layoutParams as? LayoutParams)?.let { lp ->
+                    val wantTop = if (shown.isNotEmpty()) BvTheme.dp(4) else 0
+                    if (lp.topMargin != wantTop) {
+                        lp.topMargin = wantTop
+                        previewMoreRow.layoutParams = lp
+                    }
+                }
+                previewMoreRow.setOnClickListener { onOpenReplies(item, 0L) }
+            } else {
+                previewMoreRow.visibility = GONE
+            }
+            previewBox.setOnClickListener { onOpenReplies(item, 0L) }
+        } else {
+            previewBox.visibility = GONE
+        }
+
+        applyTheme()
+    }
+
+    private fun renderRichText(
+        target: TextView,
+        text: String,
+        emojis: List<CommentEmote>,
+        jumpUrls: List<CommentJumpUrl>,
+        atTargets: List<CommentAtTarget> = emptyList(),
+        rpid: Long,
+        replyToName: String = "",
+        replyToMid: Long = 0L,
+        previewAuthorEnd: Int = 0,
+        previewHasUpBadge: Boolean = false,
+        previewBodyStart: Int = 0,
+    ) {
+        val ssb = SpannableStringBuilder(text)
+        if (previewAuthorEnd > 0 && previewAuthorEnd <= ssb.length) {
+            ssb.setSpan(
+                android.text.style.ForegroundColorSpan(themedColor(ColorRole.ReplyAuthor)),
+                0,
+                previewAuthorEnd,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            if (previewHasUpBadge) {
+                val upToken = " [UP]"
+                val upIdx = previewAuthorEnd
+                if (upIdx + upToken.length <= ssb.length) {
+                    val upDrawable = ContextCompat.getDrawable(context, R.drawable.ic_badge_comment_up)?.mutate()
+                    if (upDrawable != null) {
+                        val h = BvTheme.dp(12)
+                        val w = if (upDrawable.intrinsicHeight > 0) {
+                            (upDrawable.intrinsicWidth.toFloat() * h / upDrawable.intrinsicHeight).toInt().coerceAtLeast(BvTheme.dp(20))
+                        } else {
+                            BvTheme.dp(20)
+                        }
+                        upDrawable.setBounds(0, 0, w, h)
+                        ssb.setSpan(
+                            ImageSpan(upDrawable, ImageSpan.ALIGN_CENTER),
+                            upIdx + 1,
+                            upIdx + upToken.length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                }
+            }
+            if (previewBodyStart in 1 until ssb.length) {
+                ssb.setSpan(
+                    android.text.style.ForegroundColorSpan(themedColor(ColorRole.TextPrimary)),
+                    previewBodyStart,
+                    ssb.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        if (replyToName.isNotBlank()) {
+            val token = "@$replyToName"
+            val idx = ssb.indexOf(token)
+            if (idx >= 0) {
+                if (replyToMid > 0L) {
+                    val span = object : ClickableSpan() {
+                        override fun onClick(widget: View) {
+                            onAuthorTap?.invoke(replyToMid)
+                        }
+
+                        override fun updateDrawState(ds: TextPaint) {
+                            ds.color = themedColor(ColorRole.ReplyLink)
+                            ds.isUnderlineText = false
+                        }
+                    }
+                    ssb.setSpan(span, idx, idx + token.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else {
+                    ssb.setSpan(
+                        android.text.style.ForegroundColorSpan(themedColor(ColorRole.ReplyLink)),
+                        idx,
+                        idx + token.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+            }
+        }
+        if (atTargets.isNotEmpty()) {
+            val searchFrom = if (previewBodyStart in 1 until ssb.length) previewBodyStart else 0
+            val sortedTargets = if (atTargets.size > 1) atTargets.sortedByDescending { it.name.length } else atTargets
+            for (at in sortedTargets) {
+                if (at.name.isBlank()) continue
+                val token = "@${at.name}"
+                var idx = ssb.indexOf(token, startIndex = searchFrom)
+                while (idx >= 0) {
+                    val end = idx + token.length
+                    if (ssb.getSpans(idx, end, ClickableSpan::class.java).isEmpty()) {
+                        if (at.mid > 0L) {
+                            val span = object : ClickableSpan() {
+                                override fun onClick(widget: View) {
+                                    onAuthorTap?.invoke(at.mid)
+                                }
+
+                                override fun updateDrawState(ds: TextPaint) {
+                                    ds.color = themedColor(ColorRole.ReplyLink)
+                                    ds.isUnderlineText = false
+                                }
+                            }
+                            ssb.setSpan(span, idx, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        } else {
+                            ssb.setSpan(
+                                android.text.style.ForegroundColorSpan(themedColor(ColorRole.ReplyLink)),
+                                idx,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                    }
+                    idx = ssb.indexOf(token, startIndex = end)
+                }
+            }
+        }
+
+        // Insert jump_urls & search keywords (with trailing magnifying glass icon matching iOS 0.9.24)
+        for (jump in jumpUrls) {
+            if (jump.key.isBlank()) continue
+            var idx = ssb.indexOf(jump.key)
+            while (idx >= 0) {
+                val keyEnd = idx + jump.key.length
+                val marker = if (jump.isSearch) "🔍" else ""
+                if (marker.isNotEmpty()) {
+                    ssb.insert(keyEnd, marker)
+                }
+                val endWithMarker = keyEnd + marker.length
+                val span = object : ClickableSpan() {
+                    override fun onClick(widget: View) {
+                        if (jump.isSearch) {
+                            onClickSearchWord?.invoke(jump.key)
+                        } else if (jump.url.isNotBlank()) {
+                            onClickJumpUrl?.invoke(jump.url)
+                        }
+                    }
+
+                    override fun updateDrawState(ds: TextPaint) {
+                        ds.color = themedColor(ColorRole.ReplyLink)
+                        ds.isUnderlineText = false
+                    }
+                }
+                ssb.setSpan(span, idx, endWithMarker, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+                if (jump.isSearch) {
+                    val icon = ContextCompat.getDrawable(context, R.drawable.ic_search_16)?.mutate()
+                    if (icon != null) {
+                        val sz = BvTheme.dp(13)
+                        icon.setBounds(0, 0, sz, sz)
+                        icon.colorFilter = PorterDuffColorFilter(themedColor(ColorRole.ReplyLink), PorterDuff.Mode.SRC_IN)
+                        ssb.setSpan(ImageSpan(icon, ImageSpan.ALIGN_BASELINE), keyEnd, endWithMarker, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+                idx = ssb.indexOf(jump.key, endWithMarker)
+            }
+        }
+        target.text = ssb
+
+        if (emojis.isNotEmpty()) {
+            val boxPx = BvTheme.dp(20)
+            for (em in emojis) {
+                if (em.text.isBlank() || em.url.isBlank()) continue
+                BvImageLoader.fetchEmojiDrawable(context, em.url, boxPx) { dr: Drawable? ->
+                    if (dr == null || boundItem?.rpid != rpid) return@fetchEmojiDrawable
+                    dr.setBounds(0, 0, boxPx, boxPx)
+                    val cur = target.text as? SpannableStringBuilder ?: SpannableStringBuilder(target.text)
+                    var start = cur.indexOf(em.text)
+                    var changed = false
+                    while (start >= 0) {
+                        val end = start + em.text.length
+                        cur.setSpan(ImageSpan(dr, ImageSpan.ALIGN_BOTTOM), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        changed = true
+                        start = cur.indexOf(em.text, end)
+                    }
+                    if (changed) target.text = cur
+                }.let { emojiDisposables.add(it) }
+            }
+        }
+    }
+
+    private fun themedColor(role: ColorRole): Int =
+        if (darkGlassOverride) BvTheme.color(role, dark = true) else BvTheme.color(role)
+
+    fun setInsideSurfaceCard(inside: Boolean) {
+        if (insideSurfaceCard == inside) return
+        insideSurfaceCard = inside
+        applyTheme()
+    }
+
+    fun setDarkGlassOverride(enabled: Boolean) {
+        if (darkGlassOverride == enabled) return
+        darkGlassOverride = enabled
+        val item = boundItem
+        if (item != null) {
+            rebindDynamicThemedContent(item)
+        }
+        applyTheme()
+    }
+
+    private fun rebindDynamicThemedContent(item: CommentItem) {
+        disposeEmojiRequests()
+        if (item.isVip) {
+            vipBadge.setImageResource(if (effectiveDark()) R.drawable.ic_badge_big_vip_dark else R.drawable.ic_badge_big_vip)
+        }
+        val rawText = if (isReplyDetailRow && item.replyToName.isNotBlank() && !item.message.startsWith("回复 @")) {
+            "回复 @${item.replyToName} : ${item.message}"
+        } else {
+            item.message
+        }
+        renderRichText(
+            target = bodyView,
+            text = rawText,
+            emojis = item.emojis,
+            jumpUrls = item.jumpUrls,
+            atTargets = item.atTargets,
+            rpid = item.rpid,
+            replyToName = item.replyToName,
+            replyToMid = item.replyToMid,
+        )
+        if (!isReplyDetailRow && item.previews.isNotEmpty()) {
+            val shown = item.previews.take(3)
+            for (i in shown.indices) {
+                val tv = previewRows.getOrNull(i) ?: continue
+                if (tv.visibility != VISIBLE) continue
+                val prev = shown[i]
+                val replyTag = if (prev.replyToName.isNotBlank() && prev.replyToMid != item.mid) {
+                    " 回复 @${prev.replyToName}："
+                } else {
+                    "："
+                }
+                val upMarker = if (prev.isUp) " [UP]" else ""
+                val prefix = "${prev.uname}$upMarker$replyTag"
+                val full = "$prefix${prev.message}"
+                BvTheme.applyText(tv, TextRole.CommentPreview, ColorRole.TextSecondary, darkOverride = darkGlassOverride)
+                renderRichText(
+                    target = tv,
+                    text = full,
+                    emojis = prev.emojis,
+                    jumpUrls = prev.jumpUrls,
+                    atTargets = prev.atTargets,
+                    rpid = item.rpid,
+                    replyToName = prev.replyToName,
+                    replyToMid = prev.replyToMid,
+                    previewAuthorEnd = prev.uname.length,
+                    previewHasUpBadge = prev.isUp,
+                    previewBodyStart = prefix.length,
+                )
+            }
+        }
+        for (idx in 0 until picsRow.childCount) {
+            if (isMissingPicAt(idx)) {
+                (picsRow.getChildAt(idx) as? ImageView)?.setImageDrawable(picSkeletonDrawable())
+            }
+        }
+    }
+
+    fun applyTheme() {
+        val item = boundItem
+        setBackgroundColor(
+            when {
+                isHighlighted -> themedColor(ColorRole.AccentSoft)
+                darkGlassOverride || insideSurfaceCard -> Color.TRANSPARENT
+                else -> themedColor(ColorRole.Background)
+            }
+        )
+        avatarRingBg.setStroke(1, themedColor(ColorRole.CardBorder))
+        avatarRing.background = avatarRingBg
+        BvTheme.applyText(nameView, TextRole.CommentName, if (item?.vipPinkName == true) ColorRole.VipPink else ColorRole.TextPrimary)
+        nameView.setTextColor(themedColor(if (item?.vipPinkName == true) ColorRole.VipPink else ColorRole.TextPrimary))
+        BvTheme.applyText(bodyView, TextRole.CommentBody, ColorRole.TextPrimary)
+        bodyView.setTextColor(themedColor(ColorRole.TextPrimary))
+        BvTheme.applyText(expandToggle, TextRole.CommentMeta, ColorRole.ReplyLink)
+        expandToggle.setTextColor(themedColor(ColorRole.ReplyLink))
+        BvTheme.applyText(timeView, TextRole.CommentTime, ColorRole.CommentAux)
+        timeView.setTextColor(themedColor(ColorRole.CommentAux))
+        BvTheme.applyText(upLikedPill, TextRole.Badge, ColorRole.CommentAux)
+        upLikedPill.setTextColor(themedColor(ColorRole.CommentAux))
+        upLikedPillBg.setColor(themedColor(ColorRole.ReplyBox))
+        upLikedPillBg.cornerRadius = BvTheme.dpF(BvTheme.Radius.MICRO)
+        upLikedPill.background = upLikedPillBg
+        previewBoxBg.setColor(themedColor(ColorRole.ReplyBox))
+        previewBoxBg.cornerRadius = BvTheme.dpF(BvTheme.Radius.COVER)
+        previewBox.background = previewBoxBg
+        previewMoreText.setTextColor(themedColor(ColorRole.ReplyLink))
+        previewMoreChevron.colorFilter = PorterDuffColorFilter(themedColor(ColorRole.ReplyLink), PorterDuff.Mode.SRC_IN)
+        val likeTint = themedColor(if (item?.liked == true) ColorRole.Accent else ColorRole.CommentAux)
+        val hateTint = themedColor(if (item?.hated == true) ColorRole.Accent else ColorRole.CommentAux)
+        val auxTint = themedColor(ColorRole.CommentAux)
+        likeIcon.colorFilter = PorterDuffColorFilter(likeTint, PorterDuff.Mode.SRC_IN)
+        likeCountView.setTextColor(themedColor(if (item?.liked == true) ColorRole.AccentText else ColorRole.CommentAux))
+        hateIcon.colorFilter = PorterDuffColorFilter(hateTint, PorterDuff.Mode.SRC_IN)
+        replyIcon.colorFilter = PorterDuffColorFilter(auxTint, PorterDuff.Mode.SRC_IN)
+        moreIcon.colorFilter = PorterDuffColorFilter(auxTint, PorterDuff.Mode.SRC_IN)
+        divider.setBackgroundColor(themedColor(ColorRole.Separator))
+        topBadge.colorFilter = PorterDuffColorFilter(themedColor(ColorRole.Accent), PorterDuff.Mode.SRC_IN)
+    }
+}

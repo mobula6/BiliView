@@ -1,0 +1,823 @@
+package com.dsh.bilinative.ui.settings
+
+import android.Manifest
+import android.animation.ValueAnimator
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.dsh.bilinative.R
+import com.dsh.bilinative.theme.BvBackgroundManager
+import com.dsh.bilinative.theme.BvTheme
+import com.dsh.bilinative.theme.BvTheme.ColorRole
+import com.dsh.bilinative.theme.BvTheme.TextRole
+import com.dsh.bilinative.theme.BvThemeScheduler
+import com.dsh.bilinative.ui.common.BvComponents
+import com.dsh.bilinative.ui.common.BvDialog
+import com.dsh.bilinative.ui.common.BvInlineTimeWheelView
+import com.dsh.bilinative.ui.common.PanelContentView
+import com.dsh.bilinative.ui.common.PopInterceptable
+import com.dsh.bilinative.ui.common.SubpageHeaderHolder
+
+/**
+ * 1:1 port of iOS `BNThemeScheduleViewController`:
+ * - Header title `"自动切换深浅"` (`maxWidth = 820dp`)
+ * - Single grouped `12dp` surface card (`关闭（手动切换）` / `自定义时间` / `日落到日出`)
+ *   with `moon`/`clock`/`sun` badges; `ic_check_20` visible ONLY on the active row (`GONE` otherwise)
+ * - Conditional `"定时计划"` section (`22:00` / `07:00` defaults) with inline expandable 24h TimePicker rows
+ * - Conditional `"日落与日出"` section (`今日日出` / `今日日落` incl. 极昼/极夜, `位置来源`, `更新当前位置`)
+ * - Live `nextTransitionSummary` footer
+ */
+class ThemeSchedulePage(
+    context: Context,
+    private val onBack: () -> Unit,
+    private val inlineCardMode: Boolean = false,
+) : FrameLayout(context),
+    PanelContentView,
+    PopInterceptable,
+    BvTheme.ThemeListener,
+    BvThemeScheduler.Listener,
+    BvBackgroundManager.Listener {
+
+    private companion object {
+        const val MAX_WIDTH_DP = 820
+        const val ROW_HEIGHT_DP = 52
+    }
+
+    private data class ModeRowHolder(
+        val mode: Int,
+        val root: LinearLayout,
+        val badge: FrameLayout,
+        val icon: ImageView,
+        val title: TextView,
+        val checkIcon: ImageView,
+        val divider: View,
+    )
+
+    private data class DetailRowHolder(
+        val root: LinearLayout,
+        val badge: FrameLayout,
+        val icon: ImageView,
+        val title: TextView,
+        val value: TextView,
+        val chevron: ImageView?,
+        val divider: View,
+        val monospacedValue: Boolean,
+        val accentTitle: Boolean,
+        val timePill: Boolean = false,
+    )
+
+    private val headerHolder: SubpageHeaderHolder?
+    private val inlineHeaderRow = LinearLayout(context)
+    private val inlineBackBtn = ImageView(context)
+    private val inlineTitleView = TextView(context)
+    private val inlineHeaderDivider = View(context)
+    private val scrollView = ScrollView(context)
+    private val contentCol = LinearLayout(context)
+
+    private val modeLabel = TextView(context)
+    private val modeCard = LinearLayout(context)
+    private val modeRows = ArrayList<ModeRowHolder>()
+
+    private val customSection = LinearLayout(context)
+    private val customTopDivider = View(context)
+    private val customLabel = TextView(context)
+    private val customCard = LinearLayout(context)
+    private lateinit var darkTimeRow: DetailRowHolder
+    private lateinit var darkPickerWrap: FrameLayout
+    private lateinit var darkWheel: BvInlineTimeWheelView
+    private lateinit var darkPickerDivider: View
+    private lateinit var lightTimeRow: DetailRowHolder
+    private lateinit var lightPickerWrap: FrameLayout
+    private lateinit var lightWheel: BvInlineTimeWheelView
+    private var expandedPicker = 0 // 0=none, 1=dark, 2=light
+    private var pickerAnimator: ValueAnimator? = null
+
+    private val sunSection = LinearLayout(context)
+    private val sunTopDivider = View(context)
+    private val sunLabel = TextView(context)
+    private val sunCard = LinearLayout(context)
+    private lateinit var sunriseRow: DetailRowHolder
+    private lateinit var sunsetRow: DetailRowHolder
+    private lateinit var locationStatusRow: DetailRowHolder
+    private lateinit var refreshLocationRow: DetailRowHolder
+
+    private val footerLabel = TextView(context)
+
+    private var topInsetPx = 0
+    private var bottomInsetPx = 0
+
+    init {
+        if (inlineCardMode) {
+            headerHolder = null
+            contentCol.orientation = LinearLayout.VERTICAL
+
+            inlineHeaderRow.apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(BvTheme.Space.S8), dp(BvTheme.Space.S4), dp(BvTheme.Space.S16), dp(BvTheme.Space.S4))
+            }
+            inlineBackBtn.apply {
+                setImageResource(R.drawable.ic_chevron_left_20)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                BvComponents.applyPressFeedback(this)
+                setOnClickListener { onBack() }
+            }
+            inlineHeaderRow.addView(inlineBackBtn, LinearLayout.LayoutParams(dp(40), dp(40)))
+            inlineTitleView.apply {
+                text = "自动切换深浅"
+                maxLines = 1
+            }
+            inlineHeaderRow.addView(inlineTitleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(BvTheme.Space.S4)
+            })
+            contentCol.addView(inlineHeaderRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            contentCol.addView(inlineHeaderDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+
+            buildModeSection()
+            buildCustomSection()
+            buildSunSection()
+
+            footerLabel.setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S12), dp(BvTheme.Space.S16), dp(BvTheme.Space.S16))
+            contentCol.addView(footerLabel, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            addView(contentCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        } else {
+            val rootCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+            }
+
+            val hdr = BvComponents.createSubpageHeader(
+                context = context,
+                title = "自动切换深浅",
+                detail = "",
+                maxWidthDp = MAX_WIDTH_DP,
+                onBack = onBack,
+            )
+            headerHolder = hdr
+            rootCol.addView(hdr.root)
+
+            scrollView.apply {
+                isVerticalScrollBarEnabled = true
+                clipToPadding = false
+                layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+            val scrollWrap = FrameLayout(context)
+            contentCol.apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER_HORIZONTAL
+                )
+            }
+
+            buildModeSection()
+            buildCustomSection()
+            buildSunSection()
+
+            footerLabel.setPadding(dp(BvTheme.Space.S4), dp(BvTheme.Space.S12), dp(BvTheme.Space.S4), 0)
+            contentCol.addView(footerLabel, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+
+            scrollWrap.addView(contentCol)
+            scrollView.addView(scrollWrap)
+            rootCol.addView(scrollView)
+            addView(rootCol)
+        }
+
+        applyTheme()
+        syncFromScheduler()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        BvTheme.addListener(this)
+        BvThemeScheduler.addListener(this)
+        BvBackgroundManager.addListener(this)
+        applyTheme()
+        syncFromScheduler()
+        updateResponsiveWidth(width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+    }
+
+    override fun onDetachedFromWindow() {
+        BvTheme.removeListener(this)
+        BvThemeScheduler.removeListener(this)
+        BvBackgroundManager.removeListener(this)
+        super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0) updateResponsiveWidth(w)
+    }
+
+    override fun onPanelThemeChanged() {
+        applyTheme()
+    }
+
+    override fun onThemeChanged(isDark: Boolean) {
+        applyTheme()
+    }
+
+    override fun onThemeScheduleChanged() {
+        syncFromScheduler()
+    }
+
+    override fun onBackgroundChanged() {
+        applyTheme()
+    }
+
+    override fun canInteractivePopAt(x: Float, y: Float): Boolean {
+        if (expandedPicker != 0 && BvThemeScheduler.mode == BvThemeScheduler.MODE_CUSTOM) {
+            val activeWheel: View = if (expandedPicker == 1) darkWheel else lightWheel
+            if (activeWheel.isShown) {
+                val loc = IntArray(2)
+                val myLoc = IntArray(2)
+                activeWheel.getLocationInWindow(loc)
+                getLocationInWindow(myLoc)
+                val wx = x + myLoc[0]
+                val wy = y + myLoc[1]
+                if (wx >= loc[0] && wx <= loc[0] + activeWheel.width &&
+                    wy >= loc[1] && wy <= loc[1] + activeWheel.height
+                ) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fun applyInsets(topPx: Int, bottomPx: Int) {
+        topInsetPx = topPx
+        bottomInsetPx = bottomPx
+        updateResponsiveWidth(width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+    }
+
+    private fun buildModeSection() {
+        modeLabel.apply {
+            text = "切换方式"
+            if (inlineCardMode) {
+                setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S12), dp(BvTheme.Space.S16), dp(BvTheme.Space.S4))
+            } else {
+                setPadding(dp(BvTheme.Space.S4), 0, 0, dp(BvTheme.Space.S8))
+            }
+        }
+        contentCol.addView(modeLabel)
+
+        modeCard.orientation = LinearLayout.VERTICAL
+        contentCol.addView(modeCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        val specs = listOf(
+            Triple(BvThemeScheduler.MODE_MANUAL, "关闭（手动切换）", R.drawable.ic_moon_20),
+            Triple(BvThemeScheduler.MODE_CUSTOM, "自定义时间", R.drawable.ic_clock_20),
+            Triple(BvThemeScheduler.MODE_SUN, "日落到日出", R.drawable.ic_sun_20),
+        )
+        specs.forEachIndexed { idx, (modeValue, title, iconRes) ->
+            val holder = createModeRow(modeValue, title, iconRes, isLast = idx == specs.lastIndex)
+            modeRows.add(holder)
+            modeCard.addView(holder.root)
+        }
+    }
+
+    private fun createModeRow(mode: Int, title: String, iconRes: Int, isLast: Boolean): ModeRowHolder {
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            isFocusable = true
+        }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ROW_HEIGHT_DP)
+            setPadding(dp(BvTheme.Space.S16), 0, dp(BvTheme.Space.S16), 0)
+        }
+        val badge = FrameLayout(context)
+        val icon = ImageView(context).apply { setImageResource(iconRes) }
+        badge.addView(icon, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        row.addView(badge, LinearLayout.LayoutParams(dp(32), dp(32)))
+
+        val titleView = TextView(context).apply {
+            text = title
+            maxLines = 1
+        }
+        row.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(BvTheme.Space.S12)
+            marginEnd = dp(BvTheme.Space.S8)
+        })
+
+        val check = ImageView(context).apply {
+            setImageResource(R.drawable.ic_check_20)
+            visibility = GONE
+        }
+        row.addView(check, LinearLayout.LayoutParams(dp(20), dp(20)))
+
+        val divider = View(context).apply {
+            visibility = if (isLast) GONE else VISIBLE
+        }
+
+        wrapper.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(ROW_HEIGHT_DP)))
+        wrapper.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+            marginStart = dp(60)
+        })
+        wrapper.setOnClickListener {
+            BvThemeScheduler.mode = mode
+            if (mode != BvThemeScheduler.MODE_CUSTOM && expandedPicker != 0) {
+                setExpandedPicker(0, animated = false)
+            }
+            syncFromScheduler()
+        }
+
+        return ModeRowHolder(mode, wrapper, badge, icon, titleView, check, divider)
+    }
+
+    private fun buildCustomSection() {
+        customSection.orientation = LinearLayout.VERTICAL
+        if (inlineCardMode) {
+            customSection.addView(customTopDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                marginStart = dp(BvTheme.Space.S16)
+                marginEnd = dp(BvTheme.Space.S16)
+            })
+        }
+        customLabel.apply {
+            text = "定时计划"
+            if (inlineCardMode) {
+                setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S12), dp(BvTheme.Space.S16), dp(BvTheme.Space.S4))
+            } else {
+                setPadding(dp(BvTheme.Space.S4), dp(BvTheme.Space.S20), 0, dp(BvTheme.Space.S8))
+            }
+        }
+        customSection.addView(customLabel)
+
+        customCard.orientation = LinearLayout.VERTICAL
+        customSection.addView(customCard)
+
+        darkTimeRow = createDetailRow(
+            title = "开启深色模式",
+            iconRes = R.drawable.ic_moon_20,
+            interactive = true,
+            showChevron = false,
+            showSeparator = true,
+            monospacedValue = true,
+            accentTitle = false,
+            timePill = true,
+        ) {
+            setExpandedPicker(if (expandedPicker == 1) 0 else 1, animated = true)
+        }
+        customCard.addView(darkTimeRow.root)
+
+        darkWheel = BvInlineTimeWheelView(context).apply {
+            val cur = BvThemeScheduler.customDarkStartMin
+            setTime(cur / 60, cur % 60)
+            onTimeChanged = { hour, min ->
+                BvThemeScheduler.customDarkStartMin = hour * 60 + min
+                updateTimeLabelsOnly()
+            }
+        }
+        darkPickerWrap = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = true
+            visibility = GONE
+            addView(darkWheel, LayoutParams(LayoutParams.MATCH_PARENT, dp(BvInlineTimeWheelView.WHEEL_HEIGHT_DP)))
+        }
+        darkPickerDivider = View(context).apply {
+            visibility = GONE
+        }
+        customCard.addView(darkPickerWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0))
+        customCard.addView(darkPickerDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+            marginStart = dp(60)
+        })
+
+        lightTimeRow = createDetailRow(
+            title = "恢复浅色模式",
+            iconRes = R.drawable.ic_sun_20,
+            interactive = true,
+            showChevron = false,
+            showSeparator = false,
+            monospacedValue = true,
+            accentTitle = false,
+            timePill = true,
+        ) {
+            setExpandedPicker(if (expandedPicker == 2) 0 else 2, animated = true)
+        }
+        customCard.addView(lightTimeRow.root)
+
+        lightWheel = BvInlineTimeWheelView(context).apply {
+            val cur = BvThemeScheduler.customLightStartMin
+            setTime(cur / 60, cur % 60)
+            onTimeChanged = { hour, min ->
+                BvThemeScheduler.customLightStartMin = hour * 60 + min
+                updateTimeLabelsOnly()
+            }
+        }
+        lightPickerWrap = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = true
+            visibility = GONE
+            addView(lightWheel, LayoutParams(LayoutParams.MATCH_PARENT, dp(BvInlineTimeWheelView.WHEEL_HEIGHT_DP)))
+        }
+        customCard.addView(lightPickerWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0))
+
+        contentCol.addView(customSection)
+    }
+
+    private fun buildSunSection() {
+        sunSection.orientation = LinearLayout.VERTICAL
+        if (inlineCardMode) {
+            sunSection.addView(sunTopDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                marginStart = dp(BvTheme.Space.S16)
+                marginEnd = dp(BvTheme.Space.S16)
+            })
+        }
+        sunLabel.apply {
+            text = "日落与日出"
+            if (inlineCardMode) {
+                setPadding(dp(BvTheme.Space.S16), dp(BvTheme.Space.S12), dp(BvTheme.Space.S16), dp(BvTheme.Space.S4))
+            } else {
+                setPadding(dp(BvTheme.Space.S4), dp(BvTheme.Space.S20), 0, dp(BvTheme.Space.S8))
+            }
+        }
+        sunSection.addView(sunLabel)
+
+        sunCard.orientation = LinearLayout.VERTICAL
+        sunSection.addView(sunCard)
+
+        sunriseRow = createDetailRow("今日日出", R.drawable.ic_sun_20, interactive = false, showChevron = false, showSeparator = true, monospacedValue = true, accentTitle = false) {}
+        sunsetRow = createDetailRow("今日日落", R.drawable.ic_moon_20, interactive = false, showChevron = false, showSeparator = true, monospacedValue = true, accentTitle = false) {}
+        locationStatusRow = createDetailRow("位置来源", R.drawable.ic_alert_circle_20, interactive = false, showChevron = false, showSeparator = true, monospacedValue = false, accentTitle = false) {}
+        refreshLocationRow = createDetailRow("更新当前位置", R.drawable.ic_refresh_20, interactive = true, showChevron = true, showSeparator = false, monospacedValue = false, accentTitle = true) {
+            handleRefreshLocationTapped()
+        }
+
+        sunCard.addView(sunriseRow.root)
+        sunCard.addView(sunsetRow.root)
+        sunCard.addView(locationStatusRow.root)
+        sunCard.addView(refreshLocationRow.root)
+
+        contentCol.addView(sunSection)
+    }
+
+    private fun createDetailRow(
+        title: String,
+        iconRes: Int,
+        interactive: Boolean,
+        showChevron: Boolean,
+        showSeparator: Boolean,
+        monospacedValue: Boolean,
+        accentTitle: Boolean,
+        timePill: Boolean = false,
+        onClick: () -> Unit,
+    ): DetailRowHolder {
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = interactive
+            isFocusable = interactive
+        }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(ROW_HEIGHT_DP)
+            setPadding(dp(BvTheme.Space.S16), 0, dp(BvTheme.Space.S16), 0)
+        }
+        val badge = FrameLayout(context)
+        val icon = ImageView(context).apply { setImageResource(iconRes) }
+        badge.addView(icon, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        row.addView(badge, LinearLayout.LayoutParams(dp(32), dp(32)))
+
+        val titleView = TextView(context).apply {
+            text = title
+            maxLines = 1
+        }
+        row.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(BvTheme.Space.S12)
+            marginEnd = dp(BvTheme.Space.S8)
+        })
+
+        val valueView = TextView(context).apply {
+            maxLines = 1
+            if (timePill) {
+                gravity = Gravity.CENTER
+                minWidth = dp(64)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
+            } else {
+                gravity = Gravity.END
+            }
+        }
+        row.addView(valueView, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            if (timePill) dp(30) else LinearLayout.LayoutParams.WRAP_CONTENT,
+        ))
+
+        var chevronView: ImageView? = null
+        if (showChevron) {
+            chevronView = ImageView(context).apply {
+                setImageResource(R.drawable.ic_chevron_right_16)
+            }
+            row.addView(chevronView, LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                marginStart = dp(BvTheme.Space.S8)
+            })
+        }
+
+        val divider = View(context).apply {
+            visibility = if (showSeparator) VISIBLE else GONE
+        }
+
+        wrapper.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(ROW_HEIGHT_DP)))
+        wrapper.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+            marginStart = dp(60)
+        })
+        if (interactive) {
+            BvComponents.applyPressFeedback(wrapper)
+            wrapper.setOnClickListener { onClick() }
+        }
+
+        return DetailRowHolder(
+            root = wrapper,
+            badge = badge,
+            icon = icon,
+            title = titleView,
+            value = valueView,
+            chevron = chevronView,
+            divider = divider,
+            monospacedValue = monospacedValue,
+            accentTitle = accentTitle,
+            timePill = timePill,
+        )
+    }
+
+    private fun setExpandedPicker(target: Int, animated: Boolean) {
+        if (expandedPicker == target) return
+        expandedPicker = target
+        if (target == 1) {
+            val cur = BvThemeScheduler.customDarkStartMin
+            darkWheel.setTime(cur / 60, cur % 60)
+        } else if (target == 2) {
+            val cur = BvThemeScheduler.customLightStartMin
+            lightWheel.setTime(cur / 60, cur % 60)
+        }
+        applyDetailRowTheme(darkTimeRow, activeHighlight = target == 1)
+        applyDetailRowTheme(lightTimeRow, activeHighlight = target == 2)
+
+        pickerAnimator?.cancel()
+        val wheelPx = dp(BvInlineTimeWheelView.WHEEL_HEIGHT_DP)
+        val darkTargetH = if (target == 1) wheelPx else 0
+        val lightTargetH = if (target == 2) wheelPx else 0
+        val darkStartH = if (darkPickerWrap.visibility == VISIBLE) darkPickerWrap.height else 0
+        val lightStartH = if (lightPickerWrap.visibility == VISIBLE) lightPickerWrap.height else 0
+
+        if (!animated || BvTheme.reduceMotion) {
+            applyPickerHeight(darkPickerWrap, darkTargetH)
+            applyPickerHeight(lightPickerWrap, lightTargetH)
+            darkPickerDivider.visibility = if (target == 1) VISIBLE else GONE
+            return
+        }
+
+        if (darkTargetH > 0) darkPickerWrap.visibility = VISIBLE
+        if (lightTargetH > 0) lightPickerWrap.visibility = VISIBLE
+        darkPickerDivider.visibility = if (target == 1) VISIBLE else GONE
+
+        pickerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 220L
+            interpolator = DecelerateInterpolator(2f)
+            addUpdateListener { anim ->
+                val f = anim.animatedFraction
+                applyPickerHeight(darkPickerWrap, (darkStartH + (darkTargetH - darkStartH) * f).toInt())
+                applyPickerHeight(lightPickerWrap, (lightStartH + (lightTargetH - lightStartH) * f).toInt())
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    applyPickerHeight(darkPickerWrap, darkTargetH)
+                    applyPickerHeight(lightPickerWrap, lightTargetH)
+                }
+            })
+            start()
+        }
+    }
+
+    private fun applyPickerHeight(wrap: FrameLayout, h: Int) {
+        val clamped = h.coerceAtLeast(0)
+        wrap.visibility = if (clamped > 0) VISIBLE else GONE
+        val lp = wrap.layoutParams as? LinearLayout.LayoutParams ?: return
+        if (lp.height != clamped) {
+            lp.height = clamped
+            wrap.layoutParams = lp
+        }
+    }
+
+    private fun handleRefreshLocationTapped() {
+        val hasPerm = BvThemeScheduler.hasLocationPermission()
+        val servicesOn = BvThemeScheduler.isLocationServicesEnabled()
+        if (!hasPerm || !servicesOn) {
+            val activity = context as? Activity
+            if (!hasPerm && activity != null && BvThemeScheduler.isLocationPermissionDeclaredInManifest() &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+            ) {
+                activity.requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), 9102)
+                BvComponents.showToast(this, "请授予粗略位置权限或使用系统设置开启定位")
+                return
+            }
+            BvDialog.confirm(
+                context = context,
+                title = "未获得定位权限",
+                message = "请在系统设置中允许本应用访问位置并开启定位服务，以便按当地日出与日落时间自动切换外观。未授权时将按当前时区估算。",
+                confirmText = "前往设置",
+                cancelText = "好",
+            ) {
+                try {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", context.packageName, null)
+                    }
+                    context.startActivity(intent)
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
+        BvThemeScheduler.requestLocationRefresh()
+        syncFromScheduler()
+    }
+
+    private fun updateTimeLabelsOnly() {
+        darkTimeRow.value.text = BvThemeScheduler.formatMinutes(BvThemeScheduler.customDarkStartMin)
+        lightTimeRow.value.text = BvThemeScheduler.formatMinutes(BvThemeScheduler.customLightStartMin)
+        footerLabel.text = BvThemeScheduler.nextTransitionSummary()
+    }
+
+    private fun syncFromScheduler() {
+        val mode = BvThemeScheduler.mode
+
+        modeRows.forEach { holder ->
+            val selected = holder.mode == mode
+            holder.checkIcon.visibility = if (selected) VISIBLE else GONE
+            applyModeRowTheme(holder, selected)
+        }
+
+        val darkMin = BvThemeScheduler.customDarkStartMin
+        val lightMin = BvThemeScheduler.customLightStartMin
+        darkTimeRow.value.text = BvThemeScheduler.formatMinutes(darkMin)
+        lightTimeRow.value.text = BvThemeScheduler.formatMinutes(lightMin)
+        darkWheel.setTime(darkMin / 60, darkMin % 60)
+        lightWheel.setTime(lightMin / 60, lightMin % 60)
+
+        val sun = BvThemeScheduler.computeTodaySunResult()
+        when (sun.status) {
+            BvThemeScheduler.SUN_STATUS_POLAR_DAY -> {
+                sunriseRow.value.text = "极昼"
+                sunsetRow.value.text = "极昼"
+            }
+            BvThemeScheduler.SUN_STATUS_POLAR_NIGHT -> {
+                sunriseRow.value.text = "极夜"
+                sunsetRow.value.text = "极夜"
+            }
+            else -> {
+                sunriseRow.value.text = BvThemeScheduler.formatMinutes(sun.sunriseMin)
+                sunsetRow.value.text = BvThemeScheduler.formatMinutes(sun.sunsetMin)
+            }
+        }
+
+        locationStatusRow.value.text = BvThemeScheduler.locationStatusSummary()
+        refreshLocationRow.chevron?.visibility = VISIBLE
+
+        customSection.visibility = if (mode == BvThemeScheduler.MODE_CUSTOM) VISIBLE else GONE
+        if (mode != BvThemeScheduler.MODE_CUSTOM && expandedPicker != 0) {
+            setExpandedPicker(0, animated = false)
+        }
+        sunSection.visibility = if (mode == BvThemeScheduler.MODE_SUN) VISIBLE else GONE
+        if (mode == BvThemeScheduler.MODE_MANUAL) {
+            footerLabel.visibility = GONE
+        } else {
+            footerLabel.visibility = VISIBLE
+            footerLabel.text = BvThemeScheduler.nextTransitionSummary()
+        }
+    }
+
+    private fun updateResponsiveWidth(widthPx: Int) {
+        if (inlineCardMode || widthPx <= 0) return
+        val side = if (widthPx < dp(420)) dp(BvTheme.Layout.EDGE_COMPACT) else dp(BvTheme.Layout.EDGE_WIDE)
+        headerHolder?.root?.setPadding(side, topInsetPx + dp(BvTheme.Space.S12), side, dp(BvTheme.Space.S8))
+        scrollView.setPadding(side, dp(BvTheme.Space.S4), side, bottomInsetPx + dp(BvTheme.Space.S24))
+        val targetW = minOf(dp(MAX_WIDTH_DP), (widthPx - side * 2).coerceAtLeast(dp(260)))
+        (contentCol.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.width != targetW) {
+                lp.width = targetW
+                contentCol.layoutParams = lp
+            }
+        }
+    }
+
+    fun applyTheme() {
+        if (inlineCardMode) {
+            setBackgroundColor(Color.TRANSPARENT)
+            inlineBackBtn.setColorFilter(BvTheme.color(ColorRole.AccentText))
+            BvTheme.applyText(inlineTitleView, TextRole.SettingTitle, ColorRole.TextPrimary)
+            inlineTitleView.typeface = BvTheme.semiboldTypeface()
+            val sep = BvTheme.color(ColorRole.Separator)
+            inlineHeaderDivider.setBackgroundColor(sep)
+            customTopDivider.setBackgroundColor(sep)
+            sunTopDivider.setBackgroundColor(sep)
+            listOf(modeCard, customCard, sunCard).forEach {
+                it.background = null
+                it.clipToOutline = false
+            }
+        } else {
+            setBackgroundColor(
+                if (BvBackgroundManager.hasWallpaper()) Color.TRANSPARENT
+                else BvTheme.color(ColorRole.Background)
+            )
+            headerHolder?.let { BvComponents.applySubpageHeaderTheme(it) }
+            listOf(modeCard, customCard, sunCard).forEach {
+                BvComponents.styleSurfaceCard(it, BvTheme.Radius.SURFACE)
+            }
+        }
+
+        listOf(modeLabel, customLabel, sunLabel).forEach {
+            BvTheme.applyText(it, TextRole.CommentMeta, ColorRole.TextSecondary)
+        }
+
+        val curMode = BvThemeScheduler.mode
+        modeRows.forEach { applyModeRowTheme(it, it.mode == curMode) }
+        applyDetailRowTheme(darkTimeRow, activeHighlight = expandedPicker == 1)
+        applyDetailRowTheme(lightTimeRow, activeHighlight = expandedPicker == 2)
+        darkPickerDivider.setBackgroundColor(BvTheme.color(ColorRole.Separator))
+        darkWheel.applyTheme()
+        lightWheel.applyTheme()
+
+        applyDetailRowTheme(sunriseRow, activeHighlight = false)
+        applyDetailRowTheme(sunsetRow, activeHighlight = false)
+        applyDetailRowTheme(locationStatusRow, activeHighlight = false)
+        applyDetailRowTheme(refreshLocationRow, activeHighlight = false)
+
+        BvTheme.applyText(footerLabel, TextRole.Meta, ColorRole.TextTertiary)
+    }
+
+    private fun applyModeRowTheme(holder: ModeRowHolder, selected: Boolean) {
+        holder.badge.background = GradientDrawable().apply {
+            cornerRadius = dp(BvTheme.Radius.CONTROL.toInt()).toFloat()
+            setColor(BvTheme.color(if (selected) ColorRole.AccentSoft else ColorRole.ControlFill))
+        }
+        holder.icon.setColorFilter(BvTheme.color(if (selected) ColorRole.AccentText else ColorRole.TextSecondary))
+        BvTheme.applyText(holder.title, TextRole.Body, if (selected) ColorRole.AccentText else ColorRole.TextPrimary)
+        holder.checkIcon.setColorFilter(BvTheme.color(ColorRole.Accent))
+        holder.divider.setBackgroundColor(BvTheme.color(ColorRole.Separator))
+    }
+
+    private fun applyDetailRowTheme(holder: DetailRowHolder, activeHighlight: Boolean) {
+        holder.badge.background = GradientDrawable().apply {
+            cornerRadius = dp(BvTheme.Radius.CONTROL.toInt()).toFloat()
+            setColor(BvTheme.color(if (activeHighlight || holder.accentTitle) ColorRole.AccentSoft else ColorRole.ControlFill))
+        }
+        holder.icon.setColorFilter(BvTheme.color(if (activeHighlight || holder.accentTitle) ColorRole.AccentText else ColorRole.TextSecondary))
+        BvTheme.applyText(holder.title, TextRole.Body, if (holder.accentTitle) ColorRole.AccentText else ColorRole.TextPrimary)
+        if (holder.timePill) {
+            holder.value.background = BvComponents.roundedBg(
+                if (activeHighlight) ColorRole.AccentSoft else ColorRole.ControlFill,
+                8f,
+            )
+            BvTheme.applyText(
+                holder.value,
+                TextRole.Body,
+                if (activeHighlight) ColorRole.AccentText else ColorRole.TextPrimary,
+                monospacedDigits = true,
+            )
+            holder.value.typeface = if (activeHighlight) BvTheme.semiboldTypeface() else Typeface.DEFAULT
+        } else {
+            holder.value.background = null
+            BvTheme.applyText(
+                holder.value,
+                TextRole.Body,
+                if (activeHighlight) ColorRole.AccentText else ColorRole.TextSecondary,
+                monospacedDigits = holder.monospacedValue,
+            )
+        }
+        holder.chevron?.setColorFilter(BvTheme.color(ColorRole.TextTertiary))
+        holder.divider.setBackgroundColor(BvTheme.color(ColorRole.Separator))
+    }
+
+    private fun dp(v: Int): Int = BvTheme.dp(v)
+}

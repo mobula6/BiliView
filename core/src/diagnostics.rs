@@ -6,6 +6,9 @@ const USERS_PREFIX: &str = concat!("/", "Users", "/");
 const MOBILE_DATA_APP_PREFIX: &str = concat!("/", "var", "/mobile/", "Containers/Data/Application/");
 const MOBILE_BUNDLE_APP_PREFIX: &str =
     concat!("/", "var", "/mobile/", "Containers/Bundle/Application/");
+const ANDROID_USER_PREFIX: &str = concat!("/", "data", "/user/");
+const ANDROID_DATA_PREFIX: &str = concat!("/", "data", "/data/");
+const ANDROID_STORAGE_PREFIX: &str = concat!("/", "storage", "/emulated/");
 
 const SECRET_KEYS: &[&str] = &[
     "DedeUserID__ckMd5",
@@ -207,7 +210,13 @@ fn redact_paths(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let mut matched_prefix: Option<&str> = None;
-        for prefix in [MOBILE_DATA_APP_PREFIX, MOBILE_BUNDLE_APP_PREFIX] {
+        for prefix in [
+            MOBILE_DATA_APP_PREFIX,
+            MOBILE_BUNDLE_APP_PREFIX,
+            ANDROID_USER_PREFIX,
+            ANDROID_DATA_PREFIX,
+            ANDROID_STORAGE_PREFIX,
+        ] {
             if i + prefix.len() <= bytes.len()
                 && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
             {
@@ -411,6 +420,20 @@ mod tests {
         assert_eq!(
             sanitize_line(r#"{"access_token":"\\中文","note":"正常"}"#),
             r#"{"access_token":"<redacted>","note":"正常"}"#
+        );
+    }
+
+    #[test]
+    fn redacts_android_sandbox_paths() {
+        let user_path = format!("{}0/com.dsh.bilinative/files/logs/diag.log", ANDROID_USER_PREFIX);
+        let storage_path = format!("{}0/Download/shot.png", ANDROID_STORAGE_PREFIX);
+        let line = format!("read {} and {}", user_path, storage_path);
+        assert_eq!(
+            sanitize_line(&line),
+            format!(
+                "read {}<redacted>/com.dsh.bilinative/files/logs/diag.log and {}<redacted>/Download/shot.png",
+                ANDROID_USER_PREFIX, ANDROID_STORAGE_PREFIX
+            )
         );
     }
 }

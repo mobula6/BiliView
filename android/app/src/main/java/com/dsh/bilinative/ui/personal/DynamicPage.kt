@@ -1,0 +1,970 @@
+package com.dsh.bilinative.ui.personal
+
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import com.dsh.bilinative.core.AccountSession
+import com.dsh.bilinative.core.BiliCore
+import com.dsh.bilinative.core.BiliModels
+import com.dsh.bilinative.core.BvPopularIndexCache
+import com.dsh.bilinative.core.DynamicItem
+import com.dsh.bilinative.core.VideoCardItem
+import com.dsh.bilinative.net.BvHttpClient
+import com.dsh.bilinative.theme.BvBackgroundManager
+import com.dsh.bilinative.theme.BvGlassBackdropCoordinator
+import com.dsh.bilinative.theme.BvGlassView
+import com.dsh.bilinative.theme.BvTheme
+import com.dsh.bilinative.theme.BvTheme.ColorRole
+import com.dsh.bilinative.theme.BvTheme.TextRole
+import com.dsh.bilinative.ui.account.QrLoginDialog
+import com.dsh.bilinative.ui.common.BvComponents
+import com.dsh.bilinative.ui.common.PanelNavigationHost
+import com.dsh.bilinative.ui.common.StateOverlayView
+import com.dsh.bilinative.ui.feed.VideoCardView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/**
+ * 1:1 port of iOS `BNDynamicViewController`:
+ * - Wide (`!(H > W) && W >= 760dp`): 52% left video grid / 48% right feed + 1px divider inset 16dp T/B
+ *   with 32dp headers featuring 3x14dp Accent pill bar and no header divider
+ * - Compact (`!wideSplit`): 42dp 50/50 "视频" / "动态" segment bar with 28x2.5dp pink underline
+ *   and interactive horizontal swipe-pan gesture between the two panes
+ */
+class DynamicPage(
+    context: Context,
+    private val onOpenVideo: (VideoCardItem) -> Unit,
+    private val onOpenUserSpace: (Long) -> Unit,
+    @Suppress("UNUSED_PARAMETER") private val onOpenDynamicDetail: (DynamicItem) -> Unit = {},
+    private val sharedPool: RecyclerView.RecycledViewPool? = null,
+    private val onSearchWord: (String) -> Unit = {},
+    private val onOpenUrl: ((String) -> Unit)? = null,
+) : FrameLayout(context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val mainWrap = LinearLayout(context)
+
+    // Narrow 42dp 50/50 segment bar with 28x2.5dp pink underline
+    private val compactTabBar = FrameLayout(context)
+    private val compactTabRow = LinearLayout(context)
+    private val compactVideoTab = TextView(context)
+    private val compactDynTab = TextView(context)
+    private val compactIndicator = View(context)
+    private val compactDivider = View(context)
+
+    private val splitHost = SwipeSplitContainer(context)
+
+    // Left 52%: Video grid column
+    private val videoCol = FrameLayout(context)
+    private val videoHeaderPillView = BvGlassView(context, radiusDp = 15f)
+    private val videoHeaderPillRow = LinearLayout(context)
+    private val videoHeaderPill = View(context)
+    private val videoHeaderLabel = TextView(context)
+    private val videoSwipe = SwipeRefreshLayout(context)
+    private val videoFrame = FrameLayout(context)
+    private val videoRecycler = RecyclerView(context)
+    private val videoLayoutManager = GridLayoutManager(context, 2)
+    private val videoSpacing = GridSpacingDecoration()
+    private val videoOverlay = StateOverlayView(context)
+
+    private val splitDivider = View(context)
+
+    // Right 48%: Dynamic feed + inline detail stack
+    private val dynamicNav = PanelNavigationHost(context)
+    private val dynRootCol = FrameLayout(context)
+    private val dynHeaderPillView = BvGlassView(context, radiusDp = 15f)
+    private val dynHeaderPillRow = LinearLayout(context)
+    private val dynHeaderPill = View(context)
+    private val dynHeaderLabel = TextView(context)
+    private val dynSwipe = SwipeRefreshLayout(context)
+    private val dynFrame = FrameLayout(context)
+    private val dynRecycler = RecyclerView(context)
+    private val dynLayoutManager = LinearLayoutManager(context)
+    private val dynOverlay = StateOverlayView(context)
+
+    // Guest CTA
+    private val guestCard = LinearLayout(context)
+    private val guestTitle = TextView(context)
+    private val guestSub = TextView(context)
+    private val guestBtn = TextView(context)
+
+    private val allItems = ArrayList<DynamicItem>()
+    private val videoEntries = ArrayList<Pair<VideoCardItem, String>>()
+    private val feedItems = ArrayList<DynamicItem>()
+
+    private val videoAdapter = VideoGridAdapter()
+    private val dynAdapter = DynamicAdapter()
+
+    private var hasMore = false
+    private var loading = false
+    private var loadedOnce = false
+    private var autoBackfillCount = 0
+    private var topInsetPx = 0
+    private var bottomReservePx = 0
+    private var wideSplit = true
+    private var compactTab = 0 // 0=视频, 1=动态
+    private var pageOffset = 0f // 0f..1f in compact mode
+    private var tabAnimator: ValueAnimator? = null
+
+    init {
+        mainWrap.orientation = LinearLayout.VERTICAL
+
+        // Compact 42dp segment bar
+        compactTabRow.orientation = LinearLayout.HORIZONTAL
+        compactVideoTab.apply {
+            text = "视频"
+            gravity = Gravity.CENTER
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { selectCompactTab(0, animated = true) }
+        }
+        compactDynTab.apply {
+            text = "动态"
+            gravity = Gravity.CENTER
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener { selectCompactTab(1, animated = true) }
+        }
+        compactTabRow.addView(compactVideoTab, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        compactTabRow.addView(compactDynTab, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        compactTabBar.addView(compactTabRow, LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(42)))
+
+        compactTabBar.addView(
+            compactIndicator,
+            LayoutParams(BvTheme.dp(28), BvTheme.dpF(2.5f).toInt().coerceAtLeast(3), Gravity.BOTTOM or Gravity.START).apply {
+                bottomMargin = 1
+            },
+        )
+        compactTabBar.addView(compactDivider, LayoutParams(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM))
+        compactTabBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (!wideSplit) positionCompactIndicator(pageOffset)
+        }
+        mainWrap.addView(compactTabBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, BvTheme.dp(42)))
+
+        // Left: Videos (full-bleed list + compact floating frosted pill)
+        videoSwipe.clipToPadding = false
+        videoFrame.clipToPadding = false
+        videoSwipe.setOnRefreshListener { loadFeed(reset = true) }
+        videoRecycler.apply {
+            layoutManager = videoLayoutManager
+            adapter = videoAdapter
+            if (sharedPool != null) setRecycledViewPool(sharedPool)
+            setItemViewCacheSize(6)
+            setHasFixedSize(true)
+            itemAnimator = null
+            clipToPadding = false
+            addItemDecoration(videoSpacing)
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    BvGlassBackdropCoordinator.notifyContentScrolled(dy)
+                    val offset = rv.computeVerticalScrollOffset()
+                    updateHeaderPillForOffset(videoHeaderPillView, offset)
+                    if (dy <= 0 || loading || !hasMore) return
+                    val last = videoLayoutManager.findLastVisibleItemPosition()
+                    if (last >= videoEntries.size - 4) loadFeed(reset = false)
+                }
+
+                override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        BvGlassBackdropCoordinator.notifyScrollIdle()
+                    }
+                }
+            })
+        }
+        videoFrame.addView(videoRecycler, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        videoFrame.addView(videoOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        videoSwipe.addView(videoFrame, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        videoCol.addView(videoSwipe, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        videoHeaderPillRow.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        videoHeaderPillRow.addView(
+            videoHeaderPill,
+            LinearLayout.LayoutParams(BvTheme.dp(3), BvTheme.dp(12)).apply {
+                marginEnd = BvTheme.dp(7)
+            },
+        )
+        videoHeaderLabel.apply {
+            text = "视频"
+            maxLines = 1
+        }
+        videoHeaderPillRow.addView(videoHeaderLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        videoHeaderPillView.apply {
+            setShadowEnabled(false)
+            setPadding(BvTheme.dp(12), 0, BvTheme.dp(12), 0)
+            addView(videoHeaderPillRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener {
+                videoRecycler.smoothScrollToPosition(0)
+                updateHeaderPillForOffset(this, 0)
+            }
+        }
+        videoCol.addView(
+            videoHeaderPillView,
+            LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(30), Gravity.TOP or Gravity.START).apply {
+                topMargin = topInsetPx + BvTheme.dp(6)
+                marginStart = BvTheme.dp(14)
+            },
+        )
+
+        // Right: Dynamics (full-bleed list + compact floating frosted pill)
+        dynSwipe.clipToPadding = false
+        dynFrame.clipToPadding = false
+        dynSwipe.setOnRefreshListener { loadFeed(reset = true) }
+        dynRecycler.apply {
+            layoutManager = dynLayoutManager
+            adapter = dynAdapter
+            setItemViewCacheSize(6)
+            itemAnimator = null
+            clipToPadding = false
+            addItemDecoration(object : RecyclerView.ItemDecoration() {
+                override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: RecyclerView.State) {
+                    val side = BvTheme.dp(14)
+                    outRect.left = side
+                    outRect.right = side
+                    outRect.top = BvTheme.dp(4)
+                    outRect.bottom = BvTheme.dp(8)
+                }
+            })
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    BvGlassBackdropCoordinator.notifyContentScrolled(dy)
+                    val offset = rv.computeVerticalScrollOffset()
+                    updateHeaderPillForOffset(dynHeaderPillView, offset)
+                    if (dy <= 0 || loading || !hasMore) return
+                    val last = dynLayoutManager.findLastVisibleItemPosition()
+                    if (last >= feedItems.size - 3) loadFeed(reset = false)
+                }
+
+                override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        BvGlassBackdropCoordinator.notifyScrollIdle()
+                    }
+                }
+            })
+        }
+        dynFrame.addView(dynRecycler, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        dynFrame.addView(dynOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        dynSwipe.addView(dynFrame, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        dynRootCol.addView(dynSwipe, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        dynHeaderPillRow.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        dynHeaderPillRow.addView(
+            dynHeaderPill,
+            LinearLayout.LayoutParams(BvTheme.dp(3), BvTheme.dp(12)).apply {
+                marginEnd = BvTheme.dp(7)
+            },
+        )
+        dynHeaderLabel.apply {
+            text = "动态"
+            maxLines = 1
+        }
+        dynHeaderPillRow.addView(dynHeaderLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        dynHeaderPillView.apply {
+            setShadowEnabled(false)
+            setPadding(BvTheme.dp(12), 0, BvTheme.dp(12), 0)
+            addView(dynHeaderPillRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            BvComponents.applyPressFeedback(this)
+            setOnClickListener {
+                dynRecycler.smoothScrollToPosition(0)
+                updateHeaderPillForOffset(this, 0)
+            }
+        }
+        dynRootCol.addView(
+            dynHeaderPillView,
+            LayoutParams(LayoutParams.WRAP_CONTENT, BvTheme.dp(30), Gravity.TOP or Gravity.START).apply {
+                topMargin = topInsetPx + BvTheme.dp(6)
+                marginStart = BvTheme.dp(14)
+            },
+        )
+        dynamicNav.setRoot(dynRootCol, uniqueKey = "dynamic_root")
+
+        mainWrap.addView(splitHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(mainWrap, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        // Guest CTA
+        guestCard.apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(BvTheme.dp(28), BvTheme.dp(28), BvTheme.dp(28), BvTheme.dp(28))
+            visibility = GONE
+        }
+        guestTitle.text = "关注动态"
+        guestCard.addView(guestTitle, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = BvTheme.dp(8)
+        })
+        guestSub.apply {
+            text = "登录后即可查看关注 UP 主的最新投稿与动态"
+            gravity = Gravity.CENTER
+        }
+        guestCard.addView(guestSub, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = BvTheme.dp(18)
+        })
+        guestBtn.apply {
+            text = "登录"
+            BvComponents.stylePrimaryPill(this)
+            setPadding(BvTheme.dp(28), BvTheme.dp(10), BvTheme.dp(28), BvTheme.dp(10))
+            setOnClickListener { QrLoginDialog(context, AccountSession.snapshot().mainSlot).show() }
+        }
+        guestCard.addView(guestBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(guestCard, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+
+        val initW = resources.configuration.screenWidthDp
+        val initH = resources.configuration.screenHeightDp
+        rebuildLayout(initW.toFloat(), initH.toFloat())
+        applyTheme()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            val d = resources.displayMetrics.density
+            updateLayoutMetrics(w / d, h / d, topInsetPx, bottomReservePx)
+        }
+    }
+
+    fun updateInsets(topPx: Int, bottomPx: Int) {
+        val d = resources.displayMetrics.density
+        val wDp = if (width > 0) width / d else resources.configuration.screenWidthDp.toFloat()
+        val hDp = if (height > 0) height / d else resources.configuration.screenHeightDp.toFloat()
+        updateLayoutMetrics(wDp, hDp, topPx, bottomPx)
+    }
+
+    fun updateLayoutMetrics(widthDp: Float, heightDp: Float, topPx: Int, bottomPx: Int) {
+        topInsetPx = topPx
+        bottomReservePx = bottomPx
+        rebuildLayout(widthDp, heightDp)
+        if (wideSplit) {
+            mainWrap.setPadding(0, 0, 0, 0)
+            val sidePad = BvTheme.dp(14)
+            val headerExtra = BvTheme.dp(42)
+            videoRecycler.setPadding(sidePad, topPx + headerExtra, sidePad, bottomPx + BvTheme.dp(16))
+            dynRecycler.setPadding(0, topPx + headerExtra, 0, bottomPx + BvTheme.dp(16))
+            videoSwipe.setProgressViewOffset(false, topPx + BvTheme.dp(8), topPx + BvTheme.dp(56))
+            dynSwipe.setProgressViewOffset(false, topPx + BvTheme.dp(8), topPx + BvTheme.dp(56))
+            val pillTop = topPx + BvTheme.dp(6)
+            (videoHeaderPillView.layoutParams as? LayoutParams)?.let { lp ->
+                if (lp.topMargin != pillTop) {
+                    lp.topMargin = pillTop
+                    videoHeaderPillView.layoutParams = lp
+                }
+            }
+            (dynHeaderPillView.layoutParams as? LayoutParams)?.let { lp ->
+                if (lp.topMargin != pillTop) {
+                    lp.topMargin = pillTop
+                    dynHeaderPillView.layoutParams = lp
+                }
+            }
+        } else {
+            mainWrap.setPadding(0, topPx, 0, 0)
+            val sidePad = BvTheme.dp(12)
+            videoRecycler.setPadding(sidePad, BvTheme.dp(4), sidePad, bottomPx + BvTheme.dp(16))
+            dynRecycler.setPadding(0, BvTheme.dp(4), 0, bottomPx + BvTheme.dp(16))
+            videoSwipe.setProgressViewOffset(false, BvTheme.dp(8), BvTheme.dp(56))
+            dynSwipe.setProgressViewOffset(false, BvTheme.dp(8), BvTheme.dp(56))
+        }
+        for (i in 0 until dynamicNav.childCount) {
+            val child = dynamicNav.getChildAt(i)
+            if (child !== dynRootCol) {
+                child.setPadding(0, if (wideSplit) topPx else 0, 0, 0)
+            }
+        }
+        val cols = when {
+            wideSplit -> 2
+            widthDp < 520f -> 1
+            else -> 2
+        }
+        if (videoLayoutManager.spanCount != cols) {
+            videoLayoutManager.spanCount = cols
+            videoSpacing.cols = cols
+            videoRecycler.invalidateItemDecorations()
+        }
+        for (i in 0 until dynRecycler.childCount) {
+            (dynRecycler.getChildAt(i) as? DynamicCardView)?.setConstrainedMaxWidthDp(if (wideSplit) 0 else 820)
+        }
+    }
+
+    private fun updateHeaderPillForOffset(pill: BvGlassView, offsetPx: Int) {
+        if (!wideSplit || guestCard.visibility == VISIBLE) {
+            pill.enableLiveBlur = false
+            pill.visibility = GONE
+            return
+        }
+        val fadeDist = BvTheme.dpF(36f)
+        val clamped = offsetPx.coerceAtLeast(0).toFloat()
+        val alpha = (1f - clamped / fadeDist).coerceIn(0f, 1f)
+        pill.animate().cancel()
+        pill.translationY = -clamped.coerceAtMost(fadeDist * 1.25f)
+        pill.alpha = alpha
+        val interactive = alpha > 0.25f
+        pill.isEnabled = interactive
+        pill.isClickable = interactive
+        val vis = alpha > 0.01f
+        pill.enableLiveBlur = vis
+        pill.visibility = if (vis) VISIBLE else INVISIBLE
+    }
+
+    private fun updateFloatingHeaderPillsVisibility() {
+        updateHeaderPillForOffset(videoHeaderPillView, videoRecycler.computeVerticalScrollOffset())
+        updateHeaderPillForOffset(dynHeaderPillView, dynRecycler.computeVerticalScrollOffset())
+    }
+
+    private fun rebuildLayout(widthDp: Float, heightDp: Float) {
+        val wantWide = !(heightDp > widthDp) && widthDp >= 760f
+        if (splitHost.childCount > 0 && wantWide == wideSplit) {
+            updateFloatingHeaderPillsVisibility()
+            return
+        }
+        wideSplit = wantWide
+        tabAnimator?.cancel()
+
+        splitHost.removeAllViews()
+        (videoCol.parent as? ViewGroup)?.removeView(videoCol)
+        (splitDivider.parent as? ViewGroup)?.removeView(splitDivider)
+        (dynamicNav.parent as? ViewGroup)?.removeView(dynamicNav)
+
+        videoCol.translationX = 0f
+        dynamicNav.translationX = 0f
+
+        if (wantWide) {
+            compactTabBar.visibility = GONE
+            videoCol.visibility = VISIBLE
+            dynamicNav.visibility = VISIBLE
+            updateFloatingHeaderPillsVisibility()
+            updateFloatingHeaderPillsVisibility()
+
+            splitHost.addView(videoCol, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 0.52f))
+            splitHost.addView(
+                splitDivider,
+                LinearLayout.LayoutParams(1, LayoutParams.MATCH_PARENT).apply {
+                    topMargin = BvTheme.dp(16)
+                    bottomMargin = BvTheme.dp(16)
+                },
+            )
+            splitHost.addView(dynamicNav, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 0.48f))
+        } else {
+            compactTabBar.visibility = VISIBLE
+            updateFloatingHeaderPillsVisibility()
+            videoCol.visibility = VISIBLE
+            dynamicNav.visibility = VISIBLE
+
+            splitHost.addView(videoCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            splitHost.addView(dynamicNav, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            pageOffset = compactTab.toFloat()
+            applyCompactScrollPositions(pageOffset)
+            updateCompactTabColors()
+        }
+    }
+
+    private fun selectCompactTab(idx: Int, animated: Boolean) {
+        compactTab = idx.coerceIn(0, 1)
+        updateCompactTabColors()
+        if (wideSplit) return
+        animateCompactOffsetTo(compactTab.toFloat(), animated)
+    }
+
+    private fun animateCompactOffsetTo(target: Float, animated: Boolean) {
+        tabAnimator?.cancel()
+        if (!animated || BvTheme.reduceMotion || splitHost.width <= 0) {
+            pageOffset = target
+            applyCompactScrollPositions(pageOffset)
+            return
+        }
+        val start = pageOffset
+        tabAnimator = ValueAnimator.ofFloat(start, target).apply {
+            duration = BvTheme.Motion.PANEL_MS
+            interpolator = DecelerateInterpolator(1.5f)
+            addUpdateListener { anim ->
+                pageOffset = anim.animatedValue as Float
+                applyCompactScrollPositions(pageOffset)
+            }
+            start()
+        }
+    }
+
+    private fun applyCompactScrollPositions(offset: Float) {
+        if (wideSplit) return
+        val w = splitHost.width.toFloat()
+        val clamped = offset.coerceIn(0f, 1f)
+        if (w > 0f) {
+            videoCol.visibility = if (clamped >= 0.999f) INVISIBLE else VISIBLE
+            dynamicNav.visibility = if (clamped <= 0.001f) INVISIBLE else VISIBLE
+            videoCol.translationX = -clamped * w
+            dynamicNav.translationX = (1f - clamped) * w
+        } else {
+            videoCol.visibility = if (clamped < 0.5f) VISIBLE else GONE
+            dynamicNav.visibility = if (clamped >= 0.5f) VISIBLE else GONE
+        }
+        positionCompactIndicator(clamped)
+    }
+
+    private fun positionCompactIndicator(offset: Float) {
+        val barW = compactTabBar.width
+        if (barW <= 0) return
+        val indW = compactIndicator.layoutParams.width.toFloat()
+        val tabW = barW / 2f
+        val x = (tabW - indW) * 0.5f + offset.coerceIn(0f, 1f) * tabW
+        compactIndicator.translationX = x
+    }
+
+    private fun updateCompactTabColors() {
+        BvTheme.applyText(
+            compactVideoTab,
+            if (compactTab == 0) TextRole.CommentTabActive else TextRole.CommentTab,
+            if (compactTab == 0) ColorRole.AccentText else ColorRole.TextSecondary,
+        )
+        BvTheme.applyText(
+            compactDynTab,
+            if (compactTab == 1) TextRole.CommentTabActive else TextRole.CommentTab,
+            if (compactTab == 1) ColorRole.AccentText else ColorRole.TextSecondary,
+        )
+    }
+
+    fun ensureLoaded() {
+        if (!AccountSession.isMainLoggedIn()) {
+            showGuestMode()
+            return
+        }
+        guestCard.visibility = GONE
+        mainWrap.visibility = VISIBLE
+        updateFloatingHeaderPillsVisibility()
+        if (!loadedOnce) {
+            loadFeed(reset = true)
+        }
+    }
+
+    fun onAccountChanged() {
+        loadedOnce = false
+        autoBackfillCount = 0
+        allItems.clear()
+        videoEntries.clear()
+        feedItems.clear()
+        videoAdapter.notifyDataSetChanged()
+        dynAdapter.notifyDataSetChanged()
+        dynamicNav.popToRoot(animated = false)
+        if (visibility == VISIBLE) {
+            ensureLoaded()
+        } else if (!AccountSession.isMainLoggedIn()) {
+            showGuestMode()
+        }
+    }
+
+    fun onBackPressed(): Boolean {
+        val top = dynamicNav.topView()
+        if (top is DynamicDetailPanel && top.onHostBackPressed()) return true
+        return dynamicNav.pop(animated = true)
+    }
+
+    private fun showGuestMode() {
+        loadedOnce = false
+        videoSwipe.isRefreshing = false
+        dynSwipe.isRefreshing = false
+        mainWrap.visibility = GONE
+        videoOverlay.hideAll()
+        dynOverlay.hideAll()
+        guestCard.visibility = VISIBLE
+        updateFloatingHeaderPillsVisibility()
+    }
+
+    private fun loadFeed(reset: Boolean) {
+        if (!AccountSession.isMainLoggedIn()) {
+            showGuestMode()
+            return
+        }
+        if (loading || (!reset && !hasMore)) return
+        loading = true
+
+        if (reset) {
+            autoBackfillCount = 0
+            updateHeaderPillForOffset(videoHeaderPillView, 0)
+            updateHeaderPillForOffset(dynHeaderPillView, 0)
+            BiliCore.contentResetDynamic()
+            if (allItems.isEmpty()) {
+                videoOverlay.showLoading("正在加载视频动态…")
+                dynOverlay.showLoading("正在加载动态…")
+            }
+        } else {
+            autoBackfillCount += 1
+        }
+
+        scope.launch {
+            val url = BiliCore.contentDynamicUrl()
+            if (url.isNullOrBlank()) {
+                loading = false
+                videoSwipe.isRefreshing = false
+                dynSwipe.isRefreshing = false
+                videoOverlay.hideAll()
+                dynOverlay.hideAll()
+                return@launch
+            }
+            val body = BvHttpClient.rawGet(url).getOrElse {
+                loading = false
+                videoSwipe.isRefreshing = false
+                dynSwipe.isRefreshing = false
+                if (allItems.isEmpty()) {
+                    videoOverlay.showState(true, "视频动态加载失败", it.message ?: "请检查网络后重试", "重试") { loadFeed(true) }
+                    dynOverlay.showState(true, "动态加载失败", it.message ?: "请检查网络后重试", "重试") { loadFeed(true) }
+                }
+                return@launch
+            }
+            val parsedJson = BiliCore.contentIngestDynamic(body)
+            loading = false
+            videoSwipe.isRefreshing = false
+            dynSwipe.isRefreshing = false
+            if (parsedJson == null) {
+                if (allItems.isEmpty()) {
+                    val err = BiliCore.lastError().ifBlank { "动态解析失败" }
+                    videoOverlay.showState(true, "动态加载失败", err, "重试") { loadFeed(true) }
+                    dynOverlay.showState(true, "动态加载失败", err, "重试") { loadFeed(true) }
+                }
+                return@launch
+            }
+            loadedOnce = true
+            val snap = BiliModels.parseDynamicFeed(parsedJson)
+            hasMore = snap.hasMore
+            allItems.clear()
+            allItems.addAll(snap.items)
+
+            videoEntries.clear()
+            feedItems.clear()
+            for (dyn in allItems) {
+                val vid = dyn.video
+                if (dyn.kind == "video" && vid != null) {
+                    val enriched = vid.copy(
+                        authorName = vid.authorName.ifBlank { dyn.author },
+                        authorMid = if (vid.authorMid > 0L) vid.authorMid else dyn.authorMid,
+                        authorFace = vid.authorFace.ifBlank { dyn.avatar },
+                        isPopular = vid.isPopular || BvPopularIndexCache.contains(vid.bvid),
+                    )
+                    val relTime = BvComponents.formatPublishTime(enriched.pubDateSec, dyn.time)
+                    videoEntries.add(enriched to relTime)
+                } else {
+                    feedItems.add(dyn)
+                }
+            }
+
+            // Auto-backfill up to 3 pages if either pane starts sparse
+            if (hasMore && autoBackfillCount < 3 && (videoEntries.size < 6 || feedItems.size < 4)) {
+                videoAdapter.notifyDataSetChanged()
+                dynAdapter.notifyDataSetChanged()
+                loadFeed(reset = false)
+                return@launch
+            }
+
+            if (videoEntries.isEmpty()) {
+                videoOverlay.showState(false, "暂无视频更新", "关注 UP 主投稿新视频后会显示在这里", "刷新") { loadFeed(true) }
+            } else {
+                videoOverlay.hideAll()
+            }
+            if (feedItems.isEmpty()) {
+                dynOverlay.showState(false, "暂无关注动态", "关注 UP 主发布图文、专栏或转发后会显示在这里", "刷新") { loadFeed(true) }
+            } else {
+                dynOverlay.hideAll()
+            }
+            videoAdapter.notifyDataSetChanged()
+            dynAdapter.notifyDataSetChanged()
+        }
+    }
+
+    private fun openInlineDynamicDetail(item: DynamicItem, scrollToComments: Boolean = false) {
+        if (!wideSplit && compactTab == 0) {
+            selectCompactTab(1, animated = true)
+        }
+        val inlineDetail = DynamicDetailPanel(
+            context = context,
+            initialItem = item,
+            onBack = { dynamicNav.pop(animated = true) },
+            onOpenVideo = onOpenVideo,
+            onOpenUserSpace = onOpenUserSpace,
+            onSearchWord = onSearchWord,
+            inlineMode = true,
+            onOpenUrl = onOpenUrl,
+            onPushReplyPanel = { replyPanel ->
+                replyPanel.setPadding(0, if (wideSplit) topInsetPx else 0, 0, 0)
+                dynamicNav.push(replyPanel)
+            },
+            onPopReplyPanel = { dynamicNav.pop(animated = true) },
+            scrollToComments = scrollToComments,
+        ).apply {
+            setPadding(0, if (wideSplit) topInsetPx else 0, 0, 0)
+        }
+        dynamicNav.push(inlineDetail)
+    }
+
+    fun applyTheme() {
+        val hasWall = BvBackgroundManager.hasWallpaper()
+        val bgColor = if (hasWall) Color.TRANSPARENT else BvTheme.color(ColorRole.Background)
+        setBackgroundColor(bgColor)
+        mainWrap.setBackgroundColor(Color.TRANSPARENT)
+        splitHost.setBackgroundColor(Color.TRANSPARENT)
+        videoCol.setBackgroundColor(Color.TRANSPARENT)
+        dynRootCol.setBackgroundColor(bgColor)
+
+        val accent = BvTheme.color(ColorRole.Accent)
+        val pillRadius = BvTheme.dpF(1.5f)
+        videoHeaderPill.background = GradientDrawable().apply {
+            cornerRadius = pillRadius
+            setColor(accent)
+        }
+        dynHeaderPill.background = GradientDrawable().apply {
+            cornerRadius = pillRadius
+            setColor(accent)
+        }
+        BvTheme.applyText(videoHeaderLabel, TextRole.CommentName, ColorRole.TextPrimary)
+        videoHeaderLabel.typeface = BvTheme.semiboldTypeface()
+        BvTheme.applyText(dynHeaderLabel, TextRole.CommentName, ColorRole.TextPrimary)
+        dynHeaderLabel.typeface = BvTheme.semiboldTypeface()
+        videoHeaderPillView.applyTheme()
+        dynHeaderPillView.applyTheme()
+
+        val sep = BvTheme.color(ColorRole.Separator)
+        compactDivider.setBackgroundColor(sep)
+        splitDivider.setBackgroundColor(sep)
+        compactIndicator.background = GradientDrawable().apply {
+            cornerRadius = BvTheme.dpF(1.25f)
+            setColor(accent)
+        }
+        updateCompactTabColors()
+
+        BvTheme.applyText(guestTitle, TextRole.PageTitle, ColorRole.TextPrimary)
+        BvTheme.applyText(guestSub, TextRole.Body, ColorRole.TextSecondary)
+        BvTheme.applyText(guestBtn, TextRole.Button, ColorRole.OnAccent)
+        guestBtn.background = BvComponents.roundedBg(ColorRole.Accent, 18f)
+        videoOverlay.applyTheme()
+        dynOverlay.applyTheme()
+        dynamicNav.applyTheme()
+        for (i in 0 until videoRecycler.childCount) {
+            (videoRecycler.getChildAt(i) as? VideoCardView)?.applyTheme()
+        }
+        for (i in 0 until dynRecycler.childCount) {
+            (dynRecycler.getChildAt(i) as? DynamicCardView)?.applyTheme()
+        }
+        dynRecycler.recycledViewPool.clear()
+        dynRecycler.setItemViewCacheSize(0)
+        dynRecycler.setItemViewCacheSize(6)
+        videoRecycler.recycledViewPool.clear()
+        videoRecycler.setItemViewCacheSize(0)
+        videoRecycler.setItemViewCacheSize(6)
+    }
+
+    override fun onDetachedFromWindow() {
+        tabAnimator?.cancel()
+        scope.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    private inner class SwipeSplitContainer(context: Context) : FrameLayout(context) {
+        private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+        private var tracking = false
+        private var downX = 0f
+        private var downY = 0f
+        private var startOffset = 0f
+        private var velocityTracker: VelocityTracker? = null
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            if (wideSplit) {
+                val w = MeasureSpec.getSize(widthMeasureSpec)
+                val h = MeasureSpec.getSize(heightMeasureSpec)
+                val divW = if (splitDivider.visibility == VISIBLE) 1 else 0
+                val leftW = ((w - divW) * 0.52f).toInt().coerceAtLeast(0)
+                val rightW = (w - divW - leftW).coerceAtLeast(0)
+                val hSpec = MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY)
+                videoCol.measure(MeasureSpec.makeMeasureSpec(leftW, MeasureSpec.EXACTLY), hSpec)
+                if (splitDivider.visibility == VISIBLE) {
+                    val divTop = topInsetPx + BvTheme.dp(16)
+                    val divH = (h - divTop - BvTheme.dp(16)).coerceAtLeast(0)
+                    splitDivider.measure(
+                        MeasureSpec.makeMeasureSpec(divW, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(divH, MeasureSpec.EXACTLY),
+                    )
+                }
+                dynamicNav.measure(MeasureSpec.makeMeasureSpec(rightW, MeasureSpec.EXACTLY), hSpec)
+                setMeasuredDimension(w, h)
+            } else {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            if (wideSplit) {
+                val w = right - left
+                val h = bottom - top
+                val divW = if (splitDivider.visibility == VISIBLE) splitDivider.measuredWidth else 0
+                val leftW = ((w - divW) * 0.52f).toInt().coerceAtLeast(0)
+                val rightW = (w - divW - leftW).coerceAtLeast(0)
+                videoCol.layout(0, 0, leftW, h)
+                val divTop = topInsetPx + BvTheme.dp(16)
+                val divBot = (h - BvTheme.dp(16)).coerceAtLeast(divTop)
+                splitDivider.layout(leftW, divTop, leftW + divW, divBot)
+                dynamicNav.layout(leftW + divW, 0, leftW + divW + rightW, h)
+            } else {
+                super.onLayout(changed, left, top, right, bottom)
+                applyCompactScrollPositions(pageOffset)
+            }
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (wideSplit || dynamicNav.depth > 1) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    tabAnimator?.cancel()
+                    downX = ev.x
+                    downY = ev.y
+                    startOffset = pageOffset
+                    tracking = false
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.addMovement(ev)
+                    val dx = ev.x - downX
+                    val dy = ev.y - downY
+                    if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.4f) {
+                        val wantsLeftSwipeToDyn = dx < 0f && compactTab == 0
+                        val wantsRightSwipeToVid = dx > 0f && compactTab == 1
+                        if (wantsLeftSwipeToDyn || wantsRightSwipeToVid) {
+                            tracking = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    tracking = false
+                }
+            }
+            return false
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (!tracking || wideSplit) return super.onTouchEvent(event)
+            velocityTracker?.addMovement(event)
+            val w = width.toFloat().coerceAtLeast(1f)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - downX
+                    pageOffset = (startOffset - dx / w).coerceIn(0f, 1f)
+                    applyCompactScrollPositions(pageOffset)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val tracker = velocityTracker
+                    tracker?.computeCurrentVelocity(1000)
+                    val vx = tracker?.xVelocity ?: 0f
+                    tracker?.recycle()
+                    velocityTracker = null
+                    tracking = false
+                    val nextTab = when {
+                        vx < -650f -> 1
+                        vx > 650f -> 0
+                        pageOffset >= 0.35f -> 1
+                        else -> 0
+                    }
+                    selectCompactTab(nextTab, animated = true)
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    private inner class VideoGridAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount(): Int = videoEntries.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val view = VideoCardView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            }
+            return object : RecyclerView.ViewHolder(view) {}
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            val (card, pubTime) = videoEntries[position]
+            val view = holder.itemView as VideoCardView
+            view.bind(
+                item = card,
+                mode = VideoCardView.DisplayMode.DYNAMIC_VIDEO,
+                pubTimeText = pubTime,
+                onClick = onOpenVideo,
+            )
+            view.applyTheme()
+        }
+
+        override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
+            super.onViewAttachedToWindow(holder)
+            (holder.itemView as? VideoCardView)?.applyTheme()
+        }
+    }
+
+    private inner class DynamicAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount(): Int = feedItems.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val view = DynamicCardView(parent.context, if (wideSplit) 0 else 820).apply {
+                layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            }
+            return object : RecyclerView.ViewHolder(view) {}
+        }
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            val view = holder.itemView as DynamicCardView
+            view.setConstrainedMaxWidthDp(if (wideSplit) 0 else 820)
+            view.bind(
+                item = feedItems[position],
+                onAuthorTap = onOpenUserSpace,
+                onVideoTap = onOpenVideo,
+                onOpenDetail = { item -> openInlineDynamicDetail(item, scrollToComments = false) },
+                onCommentTap = { item -> openInlineDynamicDetail(item, scrollToComments = true) },
+                onQuoteTap = { origin -> openInlineDynamicDetail(origin, scrollToComments = false) },
+            )
+            view.syncThemeIfNeeded()
+        }
+
+        override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
+            super.onViewAttachedToWindow(holder)
+            (holder.itemView as? DynamicCardView)?.syncThemeIfNeeded()
+        }
+    }
+
+    private class GridSpacingDecoration : RecyclerView.ItemDecoration() {
+        var cols: Int = 2
+        override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: RecyclerView.State) {
+            val pos = parent.getChildAdapterPosition(view)
+            if (pos < 0) return
+            val lp = view.layoutParams as? GridLayoutManager.LayoutParams
+            val spanIndex = lp?.spanIndex ?: (pos % cols)
+            val gap = BvTheme.dp(12)
+            outRect.left = spanIndex * gap / cols
+            outRect.right = gap - (spanIndex + 1) * gap / cols
+            outRect.bottom = BvTheme.dp(12)
+        }
+    }
+}

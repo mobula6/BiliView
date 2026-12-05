@@ -9,8 +9,12 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 
 use crate::danmaku;
+use crate::dash::CodecCaps;
 use crate::player::Player;
-use crate::{cdn, comment, content, diagnostics, login, model, social, startup, state, theme_schedule, update};
+use crate::{
+    blur, cdn, comment, content, diagnostics, dock, login, model, router, social, startup, state,
+    theme_schedule, update,
+};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -516,6 +520,30 @@ pub extern "C" fn bili_player_begin_load(
         return -1;
     };
     result_status(handle.inner.begin_load(preferred_qn))
+}
+
+#[no_mangle]
+pub extern "C" fn bili_player_set_capabilities(
+    pointer: *mut BiliPlayerHandle,
+    allow_hevc: c_int,
+    allow_av1: c_int,
+    max_video_height: c_int,
+    max_fps: c_int,
+    native_dash: c_int,
+) -> c_int {
+    let Some(handle) = player_mut(pointer) else {
+        return -1;
+    };
+    handle.inner.set_capabilities(
+        CodecCaps {
+            allow_hevc: allow_hevc != 0,
+            allow_av1: allow_av1 != 0,
+            max_height: max_video_height.max(0),
+            max_fps: max_fps.max(0),
+        },
+        native_dash != 0,
+    );
+    0
 }
 
 #[no_mangle]
@@ -1832,4 +1860,93 @@ pub extern "C" fn bili_update_check_parse(
         string_arg(release_json, "发布信息").and_then(|json| update::check_latest_release(&cur, &json))
     });
     result_string(result)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform Dock layout, Link Router, Thumb URL & Blur
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn bili_dock_snap_drag(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    cur_pos: i32,
+    cur_align: i32,
+) -> *mut c_char {
+    return_string(dock::snap_drag_json(x, y, width, height, cur_pos, cur_align))
+}
+
+#[no_mangle]
+pub extern "C" fn bili_dock_resolve_metrics(
+    width_dp: f64,
+    height_dp: f64,
+    pos: i32,
+    align: i32,
+    expanded: i32,
+    capsule: i32,
+    edge_hidden: i32,
+) -> *mut c_char {
+    return_string(dock::resolve_metrics_json(
+        width_dp,
+        height_dp,
+        pos,
+        align,
+        expanded != 0,
+        capsule != 0,
+        edge_hidden != 0,
+    ))
+}
+
+#[no_mangle]
+pub extern "C" fn bili_router_parse_target(raw_target: *const c_char) -> *mut c_char {
+    if raw_target.is_null() {
+        return return_string("{\"kind\":\"unsupported\",\"url\":\"\"}".to_string());
+    }
+    let text = unsafe { CStr::from_ptr(raw_target) }.to_string_lossy();
+    return_string(router::parse_target_json(&text))
+}
+
+#[no_mangle]
+pub extern "C" fn bili_format_thumb_url(
+    raw_url: *const c_char,
+    width_px: u32,
+    height_px: u32,
+) -> *mut c_char {
+    if raw_url.is_null() {
+        return return_string(String::new());
+    }
+    let text = unsafe { CStr::from_ptr(raw_url) }.to_string_lossy();
+    return_string(blur::format_thumb_url(&text, width_px, height_px))
+}
+
+#[no_mangle]
+pub extern "C" fn bili_blur_rgba_in_place(
+    pixels: *mut u8,
+    width: u32,
+    height: u32,
+    radius: u32,
+) -> i32 {
+    if pixels.is_null() || width < 2 || height < 2 || radius == 0 {
+        return 0;
+    }
+    let byte_len = match (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+    {
+        Some(n) => n,
+        None => return 0,
+    };
+    let slice = unsafe { std::slice::from_raw_parts_mut(pixels, byte_len) };
+    if blur::blur_rgba_in_place(slice, width as usize, height as usize, radius as usize) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn bili_qr_encode_json(text: *const c_char) -> *mut c_char {
+    result_string(string_arg(text, "二维码内容").and_then(|value| crate::qr::encode_qr_json(&value)))
 }

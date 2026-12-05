@@ -20,3 +20,17 @@ SHA256SUMS.txt
 *.swp
 *.swo
 *~
+
+# Android build & signing artifacts
+android/.gradle/
+android/.kotlin/
+android/.native_build_hash
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+android/app/src/main/res/drawable-xhdpi/
+android/app/src/main/res/drawable-nodpi/
+android/app/src/main/res/mipmap-*/
+*.keystore
+*.jks
