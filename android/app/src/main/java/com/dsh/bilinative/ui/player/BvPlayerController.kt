@@ -106,14 +106,13 @@ class BvPlayerController(
     private var heartbeatInFlight = false
 
     init {
-        val headers = HashMap<String, String>().apply {
-            put("Referer", BvHttpClient.REFERER)
-            put("User-Agent", BvHttpClient.USER_AGENT)
-        }
-        BiliCore.sessionCookie()?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
-
         dataSourceFactory = OkHttpDataSource.Factory(BvHttpClient.cdnClient)
-            .setDefaultRequestProperties(headers)
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Referer" to BvHttpClient.REFERER,
+                    "User-Agent" to BvHttpClient.USER_AGENT,
+                )
+            )
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(

@@ -462,7 +462,7 @@ class DanmakuView(
                 inflightSegments.remove(segment)
                 return@launch
             }
-            val bytes = BvHttpClient.rawGetBytes(url, accountSlot = -2).getOrNull()
+            val bytes = BvHttpClient.rawGetBytes(url).getOrNull()
             inflightSegments.remove(segment)
             if (gen != sessionGen || bytes == null || bytes.isEmpty()) return@launch
             BiliCore.danmakuIngest(danmakuHandle, segment, bytes)
