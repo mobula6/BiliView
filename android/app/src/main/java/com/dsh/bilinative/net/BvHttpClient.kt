@@ -100,15 +100,28 @@ object BvHttpClient {
             .writeTimeout(18, TimeUnit.SECONDS)
             .build()
 
-        cdnClient = apiClient.newBuilder()
+        cdnClient = newCdnClient(apiClient)
+
+        restoreCachedVisitorSession()
+    }
+
+    internal fun newCdnClient(baseClient: OkHttpClient): OkHttpClient =
+        baseClient.newBuilder()
+            .cookieJar(CookieJar.NO_COOKIES)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(24, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .addNetworkInterceptor { chain ->
+                // Media and other public resources never need account cookies, including after redirects.
+                val request = chain.request()
+                if (request.header("Cookie") == null) {
+                    chain.proceed(request)
+                } else {
+                    chain.proceed(request.newBuilder().removeHeader("Cookie").build())
+                }
+            }
             .build()
-
-        restoreCachedVisitorSession()
-    }
 
     private fun restoreCachedVisitorSession() {
         val savedAt = prefs.getLong(KEY_SAVED_AT, 0L)
@@ -182,16 +195,13 @@ object BvHttpClient {
         }
     }
 
-    suspend fun rawGetBytes(url: String, accountSlot: Int = -2): Result<ByteArray> = withContext(Dispatchers.IO) {
+    suspend fun rawGetBytes(url: String): Result<ByteArray> = withContext(Dispatchers.IO) {
         try {
             val builder = Request.Builder()
                 .url(url)
                 .get()
                 .header("User-Agent", USER_AGENT)
                 .header("Referer", REFERER)
-            cookieForSlot(accountSlot)?.takeIf { it.isNotBlank() }?.let {
-                builder.header("Cookie", it)
-            }
             cdnClient.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext Result.failure(IOException("HTTP ${resp.code}"))
