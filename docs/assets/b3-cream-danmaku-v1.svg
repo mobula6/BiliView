@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>biliview B3 — 奶油白动感弹幕</title>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#FFF7FA" stroke="#E9E4EC" stroke-width="8"/>
+  <g transform="rotate(-10 256 256)">
+    <path d="M152 180 L122 124 M292 180 L322 124" stroke="#2B2D4B" stroke-width="20" stroke-linecap="round"/>
+    <circle cx="120" cy="118" r="18" fill="#00AEEC" stroke="#2B2D4B" stroke-width="9"/>
+    <circle cx="324" cy="118" r="18" fill="#FFD166" stroke="#2B2D4B" stroke-width="9"/>
+    <rect x="128" y="352" width="42" height="38" rx="12" fill="#FFF7FA" stroke="#2B2D4B" stroke-width="10"/>
+    <rect x="276" y="352" width="42" height="38" rx="12" fill="#FFF7FA" stroke="#2B2D4B" stroke-width="10"/>
+    <rect x="88" y="166" width="268" height="204" rx="52" fill="#FB7299" stroke="#2B2D4B" stroke-width="18"/>
+    <path d="M116 184 H326" stroke="#FFB6CE" stroke-width="12" stroke-linecap="round"/>
+    <rect x="114" y="192" width="216" height="150" rx="34" fill="#00AEEC" stroke="#2B2D4B" stroke-width="14"/>
+    <path d="M148 226 L148 248 M148 226 L170 226 M282 226 L260 226 M282 226 L282 248 M148 310 L148 288 M148 310 L170 310 M282 310 L282 288 M282 310 L260 310" stroke="#FFF7FA" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M204 240 L204 292 L248 266 Z" fill="#FFF7FA" stroke="#FFF7FA" stroke-width="10" stroke-linejoin="round"/>
+    <rect x="320" y="178" width="150" height="38" rx="19" fill="#FFD166" stroke="#2B2D4B" stroke-width="9"/>
+    <path d="M342 197 h44 M396 197 h20" stroke="#2B2D4B" stroke-width="8" stroke-linecap="round"/>
+    <rect x="344" y="246" width="118" height="38" rx="19" fill="#FFF7FA" stroke="#2B2D4B" stroke-width="9"/>
+    <path d="M364 256 L364 274 L380 265 Z" fill="#FB7299"/>
+    <path d="M394 265 h24 M426 265 h12" stroke="#2B2D4B" stroke-width="8" stroke-linecap="round"/>
+    <rect x="306" y="314" width="130" height="38" rx="19" fill="#00AEEC" stroke="#2B2D4B" stroke-width="9"/>
+    <path d="M326 333 h36 M372 333 h18" stroke="#2B2D4B" stroke-width="8" stroke-linecap="round"/>
+  </g>
+</svg>

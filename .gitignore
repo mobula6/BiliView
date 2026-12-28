@@ -1,0 +1,22 @@
+# Build outputs & Rust artifacts
+build/
+artifacts/
+core/target/
+*.o
+*.a
+*.dSYM/
+
+# Local iOS SDK & distribution packages
+sdk/
+*.ipa
+*.zip
+*.sha256
+SHA256SUMS.txt
+
+# Logs & OS/editor files
+*.ips
+*.log
+.DS_Store
+*.swp
+*.swo
+*~
