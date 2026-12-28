@@ -145,11 +145,23 @@ impl VideoLite {
             }
         }
         if bvid.is_empty() {
+            bvid = extract_bvid_from_url(node.str_at("jump_url"));
+        }
+        if bvid.is_empty() {
+            bvid = extract_bvid_from_url(node.str_at("url"));
+        }
+        if bvid.is_empty() {
+            bvid = extract_bvid_from_url(node.str_at("uri"));
+        }
+        if bvid.is_empty() {
             return None;
         }
         let mut aid = node.i64_at("aid");
         if aid == 0 {
             aid = node.i64_at("id");
+        }
+        if aid == 0 {
+            aid = node.i64_at("id_str");
         }
         if aid == 0 {
             if let Some(history) = history {
@@ -324,6 +336,7 @@ struct DynamicItem {
     author_mid: i64,
     avatar: String,
     time: String,
+    location: String,
     text: String,
     emojis: Vec<DynamicEmoji>,
     images: Vec<DynamicImage>,
@@ -635,6 +648,19 @@ fn extract_cvid_from_url(raw: &str) -> i64 {
     0
 }
 
+fn extract_bvid_from_url(raw: &str) -> String {
+    if let Some(pos) = raw.find("BV1") {
+        let candidate: String = raw[pos..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric())
+            .collect();
+        if candidate.len() >= 10 {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
 fn json_dim(node: &Json, primary: &str, fallback: &str) -> i64 {
     let v = node.i64_at(primary);
     if v > 0 { v } else { node.i64_at(fallback).max(0) }
@@ -788,21 +814,29 @@ fn parse_dynamic_item(raw: &Json, depth: i64) -> Option<DynamicItem> {
         .get("archive")
         .or_else(|| major.get("ugc_season"))
         .and_then(VideoLite::from_node);
-    if let Some(found) = video.as_mut() {
-        if found.author.is_empty() {
-            found.author = clean_text(author.str_at("name"), true);
-        }
-        if found.author_mid == 0 {
-            found.author_mid = author.i64_at("mid");
-        }
-        if found.cover.is_empty() {
-            found.cover = https_url(major.path_str(&["archive", "cover"]));
-        }
-        if found.published_at <= 0 && pub_ts > 0 {
-            found.published_at = pub_ts;
-        }
-        if found.publish_time_text.is_empty() && !pub_time.is_empty() {
-            found.publish_time_text = pub_time.clone();
+    let is_major_video = video.is_some();
+    if video.is_none() {
+        video = dynamic
+            .path(&["additional", "ugc"])
+            .and_then(VideoLite::from_node);
+    }
+    if is_major_video {
+        if let Some(found) = video.as_mut() {
+            if found.author.is_empty() {
+                found.author = clean_text(author.str_at("name"), true);
+            }
+            if found.author_mid == 0 {
+                found.author_mid = author.i64_at("mid");
+            }
+            if found.cover.is_empty() {
+                found.cover = https_url(major.path_str(&["archive", "cover"]));
+            }
+            if found.published_at <= 0 && pub_ts > 0 {
+                found.published_at = pub_ts;
+            }
+            if found.publish_time_text.is_empty() && !pub_time.is_empty() {
+                found.publish_time_text = pub_time.clone();
+            }
         }
     }
     let origin = if depth <= 0 {
@@ -819,7 +853,7 @@ fn parse_dynamic_item(raw: &Json, depth: i64) -> Option<DynamicItem> {
         }
     }
     let type_name = raw.str_at("type");
-    let kind = if video.is_some() {
+    let kind = if is_major_video {
         "video".to_string()
     } else if type_name.contains("ARTICLE")
         || object(major, "article").is_some()
@@ -855,7 +889,7 @@ fn parse_dynamic_item(raw: &Json, depth: i64) -> Option<DynamicItem> {
     if article_id <= 0 {
         article_id = extract_cvid_from_url(opus_jump);
     }
-    if comment_oid <= 0 || comment_type <= 0 {
+    if is_major_video && (comment_oid <= 0 || comment_type <= 0) {
         if let Some(found) = &video {
             if found.aid > 0 {
                 comment_type = 1;
@@ -891,6 +925,24 @@ fn parse_dynamic_item(raw: &Json, depth: i64) -> Option<DynamicItem> {
             }
         }
     }
+    let location = {
+        let a = clean_text(author.str_at("pub_location_text"), true);
+        if !a.is_empty() {
+            a
+        } else {
+            let b = clean_text(modules.path_str(&["module_bottom", "pub_location_text"]), true);
+            if !b.is_empty() {
+                b
+            } else {
+                let c = clean_text(basic.str_at("pub_location_text"), true);
+                if !c.is_empty() {
+                    c
+                } else {
+                    clean_text(basic.str_at("location"), true)
+                }
+            }
+        }
+    };
     let counts = |key: &str| {
         stat.get(key)
             .map(|node| node.i64_at("count"))
@@ -908,6 +960,7 @@ fn parse_dynamic_item(raw: &Json, depth: i64) -> Option<DynamicItem> {
         author_mid: author.i64_at("mid"),
         avatar: https_url(author.str_at("face")),
         time: author.str_at("pub_time").to_string(),
+        location,
         text,
         emojis,
         images,
@@ -952,6 +1005,8 @@ fn write_dynamic_item(out: &mut String, item: &DynamicItem) {
     out.push_str(&quote(&item.avatar));
     out.push_str(",\"time\":");
     out.push_str(&quote(&item.time));
+    out.push_str(",\"location\":");
+    out.push_str(&quote(&item.location));
     out.push_str(",\"text\":");
     out.push_str(&quote(&item.text));
     out.push_str(",\"emojis\":[");
@@ -1072,7 +1127,7 @@ pub fn dynamic_url() -> Result<String, String> {
         ("type", "all".to_string()),
         ("page", "1".to_string()),
         ("timezone_offset", "-480".to_string()),
-        ("features", "itemOpusStyle,opusBigCover".to_string()),
+        ("features", "itemOpusStyle,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard,commentsNewVersion,avatarAutoTheme".to_string()),
     ];
     if !state.offset.is_empty() {
         params.push(("offset", state.offset.clone()));
@@ -1081,7 +1136,7 @@ pub fn dynamic_url() -> Result<String, String> {
         Ok(url) => Ok(url),
         Err(_) => {
             let mut url = format!(
-                "{}/x/polymer/web-dynamic/v1/feed/all?type=all&page=1&timezone_offset=-480&features=itemOpusStyle,opusBigCover",
+                "{}/x/polymer/web-dynamic/v1/feed/all?type=all&page=1&timezone_offset=-480&features=itemOpusStyle,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard,commentsNewVersion,avatarAutoTheme",
                 API
             );
             if !state.offset.is_empty() {
@@ -1128,12 +1183,12 @@ pub fn dynamic_detail_url(id: &str) -> Result<String, String> {
     let params: Vec<(&str, String)> = vec![
         ("id", clean.to_string()),
         ("timezone_offset", "-480".to_string()),
-        ("features", "itemOpusStyle,opusBigCover".to_string()),
+        ("features", "itemOpusStyle,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard,commentsNewVersion,avatarAutoTheme".to_string()),
     ];
     match state::signed_api_url("/x/polymer/web-dynamic/v1/detail", &params) {
         Ok(url) => Ok(url),
         Err(_) => Ok(format!(
-            "{}/x/polymer/web-dynamic/v1/detail?id={}&timezone_offset=-480&features=itemOpusStyle,opusBigCover",
+            "{}/x/polymer/web-dynamic/v1/detail?id={}&timezone_offset=-480&features=itemOpusStyle,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard,commentsNewVersion,avatarAutoTheme",
             API,
             wbi::percent_encode(clean)
         )),
@@ -1162,7 +1217,7 @@ pub fn space_dynamic_url(mid: i64, offset: &str) -> Result<String, String> {
     let mut params: Vec<(&str, String)> = vec![
         ("host_mid", mid.to_string()),
         ("timezone_offset", "-480".to_string()),
-        ("features", "itemOpusStyle,opusBigCover".to_string()),
+        ("features", "itemOpusStyle,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard,commentsNewVersion,avatarAutoTheme".to_string()),
     ];
     if !clean_offset.is_empty() {
         params.push(("offset", clean_offset.to_string()));
@@ -1171,7 +1226,7 @@ pub fn space_dynamic_url(mid: i64, offset: &str) -> Result<String, String> {
         Ok(url) => Ok(url),
         Err(_) => {
             let mut url = format!(
-                "{}/x/polymer/web-dynamic/v1/feed/space?host_mid={}&timezone_offset=-480&features=itemOpusStyle,opusBigCover",
+                "{}/x/polymer/web-dynamic/v1/feed/space?host_mid={}&timezone_offset=-480&features=itemOpusStyle,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard,commentsNewVersion,avatarAutoTheme",
                 API, mid
             );
             if !clean_offset.is_empty() {
@@ -1718,6 +1773,7 @@ fn build_article_item_from_view_data(cvid: i64, data: &Json) -> DynamicItem {
         author_mid: author_node.i64_at("mid"),
         avatar: https_url(author_node.str_at("face")),
         time: format_unix_ymd(pub_ts),
+        location: String::new(),
         text,
         emojis,
         images,
@@ -1770,6 +1826,7 @@ pub fn parse_article_detail(cvid: i64, body: &str) -> Result<String, String> {
                 let mut author_mid = 0i64;
                 let mut avatar = String::new();
                 let mut pub_time = String::new();
+                let mut location = String::new();
                 let mut emojis = Vec::new();
                 let mut emoji_seen = HashSet::new();
                 let mut images = Vec::new();
@@ -1806,6 +1863,7 @@ pub fn parse_article_detail(cvid: i64, body: &str) -> Result<String, String> {
                                 author_mid = a.i64_at("mid");
                                 avatar = https_url(a.str_at("face"));
                                 pub_time = a.str_at("pub_time").to_string();
+                                location = clean_text(a.str_at("pub_location_text"), true);
                             }
                         }
                         "MODULE_TYPE_CONTENT" => {
@@ -1855,6 +1913,7 @@ pub fn parse_article_detail(cvid: i64, body: &str) -> Result<String, String> {
                         author_mid,
                         avatar,
                         time: pub_time,
+                        location,
                         text,
                         emojis,
                         images,
@@ -2847,5 +2906,59 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].str_at("id"), "201");
         assert_eq!(items[0].i64_at("author_mid"), 946974);
+    }
+
+    #[test]
+    fn dynamic_parses_additional_ugc_video_and_pub_location_without_changing_kind() {
+        let body = r#"{
+            "code": 0,
+            "data": {
+                "item": {
+                    "id_str": "1277798795474632705",
+                    "type": "DYNAMIC_TYPE_DRAW",
+                    "basic": { "comment_type": 11, "comment_id_str": "417656101" },
+                    "modules": {
+                        "module_author": {
+                            "mid": 15832838,
+                            "name": "喜欢就买JustBuy",
+                            "pub_time": "2026年12月04日 09:51",
+                            "pub_location_text": "发布于 广东"
+                        },
+                        "module_dynamic": {
+                            "desc": { "text": "周末分享" },
+                            "major": {
+                                "type": "MAJOR_TYPE_DRAW",
+                                "draw": { "items": [{ "src": "//i0.hdslb.com/p1.jpg", "width": 1000, "height": 800 }] }
+                            },
+                            "additional": {
+                                "type": "ADDITIONAL_TYPE_UGC",
+                                "ugc": {
+                                    "id_str": "117722620953793",
+                                    "title": "最如鱼得水的轻薄办公本 联想 瑞天 14 新品速览",
+                                    "jump_url": "//www.bilibili.com/video/BV18tkCzwEBq",
+                                    "cover": "http://i0.hdslb.com/bfs/archive/d87e.jpg",
+                                    "duration": "06:47",
+                                    "stat": { "play": "6789", "danmaku": "12" }
+                                }
+                            }
+                        },
+                        "module_stat": { "like": { "count": 106 }, "comment": { "count": 22 }, "forward": { "count": 0 } }
+                    }
+                }
+            }
+        }"#;
+        let out = parse_dynamic_detail(body).unwrap();
+        let doc = json::parse(&out).unwrap();
+        let item = doc.get("item").unwrap();
+        assert_eq!(item.str_at("kind"), "image");
+        assert_eq!(item.str_at("location"), "发布于 广东");
+        assert_eq!(item.i64_at("comment_oid"), 417656101);
+        assert_eq!(item.i64_at("comment_type"), 11);
+        let vid = item.get("video").unwrap();
+        assert_eq!(vid.str_at("bvid"), "BV18tkCzwEBq");
+        assert_eq!(vid.i64_at("aid"), 117722620953793);
+        assert_eq!(vid.i64_at("duration"), 407);
+        assert_eq!(vid.i64_at("play"), 6789);
+        assert_eq!(vid.i64_at("danmaku"), 12);
     }
 }

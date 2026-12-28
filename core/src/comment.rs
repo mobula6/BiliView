@@ -74,6 +74,13 @@ pub struct Comment {
     pub hated: bool,
     pub up_liked: bool,
     pub up_replied: bool,
+    pub note_cvid: i64,
+    pub note_url: String,
+    pub vote_title: String,
+    pub vote_count: i64,
+    pub card_label: String,
+    pub fans_medal_name: String,
+    pub fans_medal_level: i64,
     pub emojis: Vec<Emoji>,
     pub pictures: Vec<Picture>,
     pub at_targets: Vec<AtTarget>,
@@ -293,6 +300,103 @@ fn parse_jump_urls(content: &Json) -> Vec<JumpUrl> {
     out
 }
 
+fn is_bare_id_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || (!bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_')
+}
+
+fn is_bare_id_boundary_after(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_')
+}
+
+fn append_bare_id_jump_urls(message: &str, out: &mut Vec<JumpUrl>) {
+    if message.is_empty() {
+        return;
+    }
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for jump in out.iter() {
+        if jump.key.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(pos) = message[from..].find(&jump.key) {
+            let abs = from + pos;
+            covered.push((abs, abs + jump.key.len()));
+            from = abs + jump.key.len();
+        }
+    }
+    let is_covered = |s: usize, e: usize, spans: &[(usize, usize)]| -> bool {
+        spans.iter().any(|&(cs, ce)| s < ce && e > cs)
+    };
+
+    let bytes = message.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if !is_bare_id_boundary_before(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let b0 = bytes[i];
+        let b1 = bytes[i + 1];
+        if (b0 == b'B' || b0 == b'b') && (b1 == b'V' || b1 == b'v') && i + 12 <= bytes.len() {
+            let slice = &bytes[i + 2..i + 12];
+            if slice.iter().all(|b| b.is_ascii_alphanumeric()) && is_bare_id_boundary_after(bytes, i + 12) {
+                let end = i + 12;
+                let key_str = &message[i..end];
+                if !is_covered(i, end, &covered) && !out.iter().any(|j| j.key == key_str) {
+                    let bvid = format!("BV{}", &key_str[2..]);
+                    out.push(JumpUrl {
+                        key: key_str.to_string(),
+                        title: String::new(),
+                        url: format!("https://www.bilibili.com/video/{}", bvid),
+                        icon: String::new(),
+                        kind: 1,
+                        is_search: false,
+                    });
+                    covered.push((i, end));
+                }
+                i = end;
+                continue;
+            }
+        }
+        let prefix_kind = match (b0.to_ascii_lowercase(), b1.to_ascii_lowercase()) {
+            (b'a', b'v') => Some("av"),
+            (b'c', b'v') => Some("cv"),
+            (b'a', b'u') => Some("au"),
+            _ => None,
+        };
+        if let Some(kind_tag) = prefix_kind {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > i + 2 && is_bare_id_boundary_after(bytes, end) {
+                let key_str = &message[i..end];
+                let num_part = &key_str[2..];
+                if !is_covered(i, end, &covered) && !out.iter().any(|j| j.key == key_str) {
+                    let url = match kind_tag {
+                        "av" => format!("https://www.bilibili.com/video/av{}", num_part),
+                        "cv" => format!("https://www.bilibili.com/read/cv{}", num_part),
+                        "au" => format!("https://www.bilibili.com/audio/au{}", num_part),
+                        _ => String::new(),
+                    };
+                    out.push(JumpUrl {
+                        key: key_str.to_string(),
+                        title: String::new(),
+                        url,
+                        icon: String::new(),
+                        kind: 0,
+                        is_search: false,
+                    });
+                    covered.push((i, end));
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 fn strip_reply_colon(after_name: &str) -> Option<&str> {
     let trimmed = after_name.trim_start_matches(' ');
     trimmed.strip_prefix('：').or_else(|| trimmed.strip_prefix(':'))
@@ -391,12 +495,74 @@ fn parse_comment_node(node: &Json, upper_mid: i64, top: bool, with_preview: bool
     let up_action = node.get("up_action").unwrap_or(&Json::Null);
     let message = content.str_at("message").trim().to_string();
     let emojis = parse_emojis(content);
-    let pictures = parse_pictures(content);
-    if message.is_empty() && emojis.is_empty() && pictures.is_empty() {
+    let mut pictures = parse_pictures(content);
+    let rich_note = content.path(&["rich_text", "note"]);
+    let note_url = rich_note
+        .map(|n| normalize_jump_url(n.str_at("click_url")))
+        .unwrap_or_default();
+    let mut note_cvid = rich_note.map(|n| n.i64_at("cvid")).unwrap_or(0).max(0);
+    if note_cvid <= 0 && !note_url.is_empty() {
+        let parsed = crate::router::parse_target_json(&note_url);
+        if let Ok(obj) = json::parse(&parsed) {
+            if obj.str_at("kind") == "article" {
+                note_cvid = obj.i64_at("id").max(0);
+            }
+        }
+    }
+    if pictures.is_empty() {
+        if let Some(note_imgs) = rich_note.and_then(|n| n.get("images")).and_then(Json::as_array) {
+            for img in note_imgs {
+                let raw_url = {
+                    let s = img.as_str().unwrap_or("");
+                    if !s.is_empty() {
+                        s
+                    } else {
+                        let u = img.str_at("img_src");
+                        if !u.is_empty() { u } else { img.str_at("url") }
+                    }
+                };
+                let url = https_url(raw_url);
+                if !url.is_empty() {
+                    pictures.push(Picture {
+                        url,
+                        width: img.i64_at("img_width").max(0),
+                        height: img.i64_at("img_height").max(0),
+                    });
+                }
+            }
+        }
+    }
+    if message.is_empty() && emojis.is_empty() && pictures.is_empty() && note_url.is_empty() {
         return None;
     }
     let at_targets = parse_at_targets(content);
-    let jump_urls = parse_jump_urls(content);
+    let mut jump_urls = parse_jump_urls(content);
+    append_bare_id_jump_urls(&message, &mut jump_urls);
+    let (vote_title, vote_count) = match content.get("vote") {
+        Some(vote) => {
+            let t = vote.str_at("title").trim().to_string();
+            let c = vote.get("cnt").and_then(Json::as_i64)
+                .or_else(|| vote.get("count").and_then(Json::as_i64))
+                .unwrap_or(0)
+                .max(0);
+            (t, c)
+        }
+        None => (String::new(), 0),
+    };
+    let card_label = reply_control
+        .get("card_label")
+        .and_then(Json::as_array)
+        .and_then(|arr| arr.first())
+        .map(|item| item.str_at("text_content").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let (fans_medal_name, fans_medal_level) = match member.get("fans_detail") {
+        Some(fd) => (
+            fd.str_at("medal_name").trim().to_string(),
+            fd.i64_at("level").max(0),
+        ),
+        None => (String::new(), 0),
+    };
     let (reply_to_name, reply_to_mid, reply_body) = extract_reply_target(&message, &at_targets);
     let mid = member.i64_at("mid");
     let mut time_text = reply_control.str_at("time_desc").to_string();
@@ -463,6 +629,13 @@ fn parse_comment_node(node: &Json, upper_mid: i64, top: bool, with_preview: bool
         hated: node.i64_at("action") == 2,
         up_liked: up_action.bool_at("like"),
         up_replied: up_action.bool_at("reply"),
+        note_cvid,
+        note_url,
+        vote_title,
+        vote_count,
+        card_label,
+        fans_medal_name,
+        fans_medal_level,
         emojis,
         pictures,
         at_targets,
@@ -535,6 +708,20 @@ fn push_comment(out: &mut String, comment: &Comment, with_previews: bool) {
     out.push_str(if comment.up_liked { "true" } else { "false" });
     out.push_str(",\"up_replied\":");
     out.push_str(if comment.up_replied { "true" } else { "false" });
+    out.push_str(",\"note_cvid\":");
+    out.push_str(&comment.note_cvid.to_string());
+    out.push_str(",\"note_url\":");
+    out.push_str(&quote(&comment.note_url));
+    out.push_str(",\"vote_title\":");
+    out.push_str(&quote(&comment.vote_title));
+    out.push_str(",\"vote_count\":");
+    out.push_str(&comment.vote_count.to_string());
+    out.push_str(",\"card_label\":");
+    out.push_str(&quote(&comment.card_label));
+    out.push_str(",\"fans_medal_name\":");
+    out.push_str(&quote(&comment.fans_medal_name));
+    out.push_str(",\"fans_medal_level\":");
+    out.push_str(&comment.fans_medal_level.to_string());
     out.push_str(",\"emojis\":[");
     for (index, emoji) in comment.emojis.iter().enumerate() {
         if index > 0 { out.push(','); }
@@ -594,7 +781,8 @@ fn push_comment(out: &mut String, comment: &Comment, with_previews: bool) {
 }
 
 fn comments_json(comments: &[Comment]) -> String {
-    let mut out = String::from("[");
+    let mut out = String::with_capacity(comments.len().saturating_mul(512) + 16);
+    out.push('[');
     for (index, comment) in comments.iter().enumerate() {
         if index > 0 { out.push(','); }
         push_comment(&mut out, comment, true);
@@ -617,20 +805,18 @@ pub fn parse_main(body: &str, upper_mid: i64, loaded_before: usize, requested_mo
         data.path_i64(&["upper", "mid"])
     };
     let mut comments = Vec::new();
-    let mut seen = Vec::<i64>::new();
+    let mut seen = std::collections::HashSet::<i64>::new();
     if let Some(top_list) = data.get("top_replies").and_then(Json::as_array) {
         for node in top_list {
             if let Some(comment) = parse_comment_node(node, effective_upper_mid, true, true) {
-                if seen.contains(&comment.rpid) { continue; }
-                seen.push(comment.rpid);
+                if !seen.insert(comment.rpid) { continue; }
                 comments.push(comment);
             }
         }
     }
     if let Some(top) = data.get("top") {
         if let Some(comment) = parse_comment_node(top, effective_upper_mid, true, true) {
-            if !seen.contains(&comment.rpid) {
-                seen.push(comment.rpid);
+            if seen.insert(comment.rpid) {
                 comments.push(comment);
             }
         }
@@ -638,8 +824,7 @@ pub fn parse_main(body: &str, upper_mid: i64, loaded_before: usize, requested_mo
     if let Some(list) = data.get("replies").and_then(Json::as_array) {
         for node in list {
             if let Some(comment) = parse_comment_node(node, effective_upper_mid, false, true) {
-                if seen.contains(&comment.rpid) { continue; }
-                seen.push(comment.rpid);
+                if !seen.insert(comment.rpid) { continue; }
                 comments.push(comment);
             }
         }
@@ -685,12 +870,11 @@ pub fn parse_replies(body: &str, upper_mid: i64) -> Result<ReplyPage, String> {
     };
     let root_comment = data.get("root").and_then(|node| parse_comment_node(node, effective_upper_mid, false, false));
     let mut replies = Vec::new();
-    let mut seen = Vec::<i64>::new();
+    let mut seen = std::collections::HashSet::<i64>::new();
     if let Some(list) = data.get("replies").and_then(Json::as_array) {
         for node in list {
             if let Some(comment) = parse_comment_node(node, effective_upper_mid, false, false) {
-                if seen.contains(&comment.rpid) { continue; }
-                seen.push(comment.rpid);
+                if !seen.insert(comment.rpid) { continue; }
                 replies.push(comment);
             }
         }
@@ -731,17 +915,25 @@ pub fn replies_page_url(oid: i64, root_rpid: i64, page: i64) -> String {
 
 pub fn main_url_with_type(oid: i64, reply_type: i32, mode: i32, next: i64, offset: &str) -> String {
     let rtype = normalized_reply_type(reply_type);
+    let pagination = format!("{{\"offset\":{}}}", quote(offset));
+    let wbi_params: Vec<(&str, String)> = vec![
+        ("oid", oid.to_string()),
+        ("type", rtype.to_string()),
+        ("mode", mode.to_string()),
+        ("pagination_str", pagination.clone()),
+        ("plat", "1".to_string()),
+        ("web_location", "1315875".to_string()),
+    ];
+    if let Ok(signed) = crate::state::signed_api_url("/x/v2/reply/wbi/main", &wbi_params) {
+        return signed;
+    }
     let mut url = format!(
         "{}/x/v2/reply/main?type={}&oid={}&mode={}&next={}&plat=1&web_location=1315875",
         API, rtype, oid, mode, next
     );
-    if !offset.is_empty() {
-        let pagination = format!("{{\"offset\":\"{}\"}}", offset);
+    if !offset.is_empty() || next == 0 {
         url.push_str("&pagination_str=");
         url.push_str(&wbi::percent_encode(&pagination));
-    } else if next == 0 {
-        url.push_str("&pagination_str=");
-        url.push_str(&wbi::percent_encode("{\"offset\":\"\"}"));
     }
     url
 }
@@ -1035,10 +1227,9 @@ fn ingest_list_into(state: &mut ListState, body: &str) -> Result<String, String>
     if state.upper_mid <= 0 && page.upper_mid > 0 {
         state.upper_mid = page.upper_mid;
     }
-    let mut seen: Vec<i64> = state.comments.iter().map(|comment| comment.rpid).collect();
+    let mut seen: std::collections::HashSet<i64> = state.comments.iter().map(|comment| comment.rpid).collect();
     for comment in page.comments {
-        if comment.rpid == 0 || seen.contains(&comment.rpid) { continue; }
-        seen.push(comment.rpid);
+        if comment.rpid == 0 || !seen.insert(comment.rpid) { continue; }
         state.comments.push(comment);
     }
     state.total = page.total.max(state.comments.len() as i64);
@@ -1138,10 +1329,9 @@ fn ingest_replies_into(state: &mut ReplyState, body: &str) -> Result<String, Str
     if state.root.is_none() {
         state.root = page.root;
     }
-    let mut seen: Vec<i64> = state.replies.iter().map(|comment| comment.rpid).collect();
+    let mut seen: std::collections::HashSet<i64> = state.replies.iter().map(|comment| comment.rpid).collect();
     for comment in page.replies {
-        if comment.rpid == 0 || seen.contains(&comment.rpid) { continue; }
-        seen.push(comment.rpid);
+        if comment.rpid == 0 || !seen.insert(comment.rpid) { continue; }
         state.replies.push(comment);
     }
     resolve_missing_reply_to_mids(&mut state.replies, state.root.as_ref());
@@ -1240,6 +1430,8 @@ mod tests {
 
     #[test]
     fn encodes_pagination_offset() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::state::clear_visitor();
         let url = main_url(7, MODE_LATEST, 2, "a+b/c=");
         assert!(url.contains("mode=2"));
         assert!(url.contains("pagination_str=%7B%22offset%22%3A%22a%2Bb%2Fc%3D%22%7D"));
@@ -1296,6 +1488,7 @@ mod tests {
         assert_eq!(r.reply_body, "同意 [tv_doge]");
 
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::state::clear_visitor();
         reset_list_with_type(999, 17, MODE_HOT, 77);
         assert!(list_url().unwrap().contains("type=17&oid=999"));
         reset_replies_with_type(999, 11, 10, 77, MODE_LATEST);
@@ -1748,6 +1941,7 @@ mod tests {
     #[test]
     fn keyed_comment_and_reply_states_do_not_cross_corrupt() {
         let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::state::clear_visitor();
         reset_list_with_type(1001, 1, MODE_HOT, 10);
         let p1_a = r#"{"code":0,"data":{"cursor":{"is_end":false,"next":2,"all_count":20,"mode":3},"replies":[{"rpid":8001,"oid":1001,"mid":10,"content":{"message":"Video A page 1"},"member":{"mid":"10","uname":"OwnerA"}}]}}"#;
         ingest_list_for(1001, 1, MODE_HOT, p1_a).unwrap();
@@ -1778,5 +1972,84 @@ mod tests {
         assert!(replies_url_for(1001, 1, 8001, MODE_HOT).unwrap().contains("oid=1001"));
         assert!(replies_snapshot_for(1001, 1, 8001, MODE_HOT).contains("\"rpid\":8101"));
         assert!(!replies_snapshot_for(1001, 1, 8001, MODE_HOT).contains("\"rpid\":9101"));
+    }
+
+    #[test]
+    fn parses_bare_ids_note_vote_card_label_and_fans_medal() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let doc = r##"{
+            "code": 0,
+            "data": {
+                "cursor": { "all_count": 1, "is_end": true, "mode": 3 },
+                "replies": [
+                    {
+                        "rpid": 9901,
+                        "oid": 99,
+                        "mid": 55,
+                        "ctime": 1700000500,
+                        "like": 42,
+                        "up_action": { "like": true, "reply": true },
+                        "member": {
+                            "mid": "55",
+                            "uname": "FanUser",
+                            "fans_detail": { "medal_name": "小电视", "level": 12 }
+                        },
+                        "reply_control": {
+                            "card_label": [ { "text_content": "热评" } ]
+                        },
+                        "content": {
+                            "message": "推荐看 BV1xx411c7mD 和 cv123456 还有 https://www.bilibili.com/video/BV1ab411c7mD",
+                            "jump_url": {
+                                "https://www.bilibili.com/video/BV1ab411c7mD": {
+                                    "title": "已有标题的视频",
+                                    "pc_url": "https://www.bilibili.com/video/BV1ab411c7mD"
+                                }
+                            },
+                            "rich_text": {
+                                "note": {
+                                    "click_url": "https://www.bilibili.com/read/cv888777",
+                                    "cvid": 888777
+                                }
+                            },
+                            "vote": {
+                                "title": "你喜欢哪个版本？",
+                                "cnt": 1234
+                            }
+                        }
+                    }
+                ]
+            }
+        }"##;
+        let _ = reset_list(99, MODE_HOT, 0);
+        let snap = ingest_list(doc).unwrap();
+        assert!(snap.contains("\"up_replied\":true"));
+        assert!(snap.contains("\"note_cvid\":888777"));
+        assert!(snap.contains("\"note_url\":\"https://www.bilibili.com/read/cv888777\""));
+        assert!(snap.contains("\"vote_title\":\"你喜欢哪个版本？\",\"vote_count\":1234"));
+        assert!(snap.contains("\"card_label\":\"热评\""));
+        assert!(snap.contains("\"fans_medal_name\":\"小电视\",\"fans_medal_level\":12"));
+        assert!(snap.contains("\"key\":\"BV1xx411c7mD\""));
+        assert!(snap.contains("\"key\":\"cv123456\""));
+        assert!(!snap.contains("\"key\":\"BV1ab411c7mD\""));
+    }
+
+    #[test]
+    fn main_url_prefers_wbi_and_json_escapes_offset_when_keys_ready() {
+        let _guard = crate::TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        crate::state::clear_visitor();
+        crate::state::ingest_nav(
+            r#"{"code":0,"data":{"isLogin":false,"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}"#,
+        )
+        .unwrap();
+        let url = main_url_with_type(417948025, 11, MODE_LATEST, 2, "{\"cursor\":2}");
+        assert!(url.starts_with("https://api.bilibili.com/x/v2/reply/wbi/main?"));
+        assert!(url.contains("type=11"));
+        assert!(url.contains("oid=417948025"));
+        assert!(url.contains("mode=2"));
+        assert!(url.contains("w_rid="));
+        assert!(url.contains("wts="));
+        assert!(!url.contains("&next="));
+        assert!(url.contains("%5C%22cursor%5C%22%3A2"));
+        crate::state::clear_visitor();
     }
 }

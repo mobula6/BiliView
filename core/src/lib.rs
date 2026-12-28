@@ -5,12 +5,14 @@
 //! and input. The C ABI lives in `ffi.rs`; every exported string is allocated
 //! by Rust and released with `bili_string_free`.
 
+mod blur;
 mod cdn;
 mod comment;
 mod content;
 mod danmaku;
 mod dash;
 mod diagnostics;
+mod dock;
 mod ffi;
 mod json;
 mod login;
@@ -18,6 +20,8 @@ mod md5;
 mod media;
 mod model;
 mod player;
+mod qr;
+mod router;
 mod social;
 mod startup;
 mod state;

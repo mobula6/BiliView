@@ -119,6 +119,12 @@ typedef enum BiliPlayerError {
 
 BiliPlayerHandle *bili_player_create(void);
 void bili_player_destroy(BiliPlayerHandle *player);
+int32_t bili_player_set_capabilities(BiliPlayerHandle *player,
+                                     int32_t allow_hevc,
+                                     int32_t allow_av1,
+                                     int32_t max_video_height,
+                                     int32_t max_fps,
+                                     int32_t native_dash);
 int32_t bili_player_begin_load(BiliPlayerHandle *player, int32_t preferred_qn);
 int32_t bili_player_load_playurl(BiliPlayerHandle *player, const char *body);
 /* Episode list and part switching share the prepared media pipeline. */
@@ -161,6 +167,8 @@ char *bili_danmaku_ingest(BiliDanmakuHandle *danmaku, int32_t segment,
                           const uint8_t *data, int32_t length);
 char *bili_danmaku_configure(BiliDanmakuHandle *danmaku, const char *body);
 void bili_danmaku_seek(BiliDanmakuHandle *danmaku, int64_t time_ms);
+uint64_t bili_danmaku_advance(BiliDanmakuHandle *danmaku, int64_t time_ms,
+                              double width, double height, double base_font);
 char *bili_danmaku_tick(BiliDanmakuHandle *danmaku, int64_t time_ms,
                         double width, double height, double base_font);
 char *bili_danmaku_snapshot(BiliDanmakuHandle *danmaku);
@@ -356,6 +364,25 @@ char *bili_sanitize_diagnostic_line(const char *line);
 /* Parses a GitHub Releases `/releases/latest` JSON payload against `current_version`
    and returns normalized update metadata JSON, or NULL on error; release with bili_string_free(). */
 char *bili_update_check_parse(const char *current_version, const char *release_json);
+
+/* Cross-platform Dock 4-edge 12-slot snap & geometry metrics. */
+char *bili_dock_snap_drag(double x, double y, double width, double height, int32_t cur_pos, int32_t cur_align);
+char *bili_dock_resolve_metrics(double width_dp, double height_dp, int32_t pos, int32_t align,
+                                int32_t expanded, int32_t capsule, int32_t edge_hidden);
+
+/* Cross-platform in-app link target parser & Bili CDN thumbnail URL builder. */
+char *bili_router_parse_target(const char *raw_target);
+char *bili_format_thumb_url(const char *raw_url, uint32_t width_px, uint32_t height_px);
+
+/* In-place 3-pass fast RGBA blur for Android API < 31 / software backdrop buffers. Returns 1 on success. */
+int32_t bili_blur_rgba_in_place(uint8_t *pixels, uint32_t width, uint32_t height, uint32_t radius);
+
+/* Single-pass fused progressive top-edge blur (opaque src [width x cap_h] -> premultiplied dst [width x zone_h]). Returns 1 on success. */
+int32_t bili_progressive_top_blur(const uint8_t *src_pixels, uint32_t width, uint32_t cap_height,
+                                  uint8_t *dst_pixels, uint32_t zone_height, float strength);
+
+/* Encodes UTF-8 string into QR matrix JSON {"size": N, "modules": "0101..."}; release with bili_string_free(). */
+char *bili_qr_encode_json(const char *text);
 
 #ifdef __cplusplus
 }

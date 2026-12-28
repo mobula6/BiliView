@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 
-use crate::dash::{self, DashSelection};
+use crate::dash::{self, CodecCaps, DashSelection};
 use crate::json::{self, quote, Json};
 use crate::media::{filter_accept_quality, https_url, preferred_url, quality_label};
 use crate::model::clean_text;
@@ -222,6 +222,8 @@ pub struct Player {
     current_cid: i64,
     current_part: usize,
     speed: f64,
+    caps: CodecCaps,
+    native_dash: bool,
 }
 
 impl Default for Player {
@@ -242,6 +244,8 @@ impl Default for Player {
             current_cid: 0,
             current_part: 0,
             speed: 1.0,
+            caps: CodecCaps::default(),
+            native_dash: false,
         }
     }
 }
@@ -249,6 +253,11 @@ impl Default for Player {
 impl Player {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_capabilities(&mut self, caps: CodecCaps, native_dash: bool) {
+        self.caps = caps;
+        self.native_dash = native_dash;
     }
 
     pub fn set_parts(&mut self, cid: i64, body: &str) -> Result<(), String> {
@@ -318,9 +327,10 @@ impl Player {
         if self.phase != Phase::Loading {
             return Err("播放器不处于加载状态".to_string());
         }
-        match parse_playurl(body, self.requested_qn) {
+        match parse_playurl(body, self.requested_qn, self.caps) {
             Ok(selection) => {
-                let dash_waiting = selection.is_dash() && !selection.dash_complete();
+                let dash_waiting =
+                    !self.native_dash && selection.is_dash() && !selection.dash_complete();
                 self.selection = Some(selection);
                 self.phase = if dash_waiting { Phase::Loading } else { Phase::Ready };
                 self.error = ERROR_NONE;
@@ -413,9 +423,10 @@ impl Player {
         if self.switch_state != SWITCH_PREPARING {
             return Err("没有正在准备的画质".to_string());
         }
-        match parse_playurl(body, self.switch_target_qn) {
+        match parse_playurl(body, self.switch_target_qn, self.caps) {
             Ok(selection) => {
-                let waiting = selection.is_dash() && !selection.dash_complete();
+                let waiting =
+                    !self.native_dash && selection.is_dash() && !selection.dash_complete();
                 self.switch_selection = Some(selection);
                 if !waiting {
                     self.switch_state = SWITCH_READY;
@@ -653,7 +664,11 @@ pub fn error_text(code: i32) -> &'static str {
     }
 }
 
-fn parse_playurl(body: &str, requested_qn: i32) -> Result<Selection, (i32, String)> {
+fn parse_playurl(
+    body: &str,
+    requested_qn: i32,
+    caps: CodecCaps,
+) -> Result<Selection, (i32, String)> {
     let root = json::parse(body)
         .map_err(|error| (ERROR_UNAVAILABLE, format!("播放数据解析失败：{}", error)))?;
     let code = root.i64_at("code") as i32;
@@ -672,7 +687,7 @@ fn parse_playurl(body: &str, requested_qn: i32) -> Result<Selection, (i32, Strin
     let loudness = parse_loudness(data);
     let mut dash_error: Option<String> = None;
     if data.get("dash").is_some_and(|node| matches!(node, Json::Obj(_))) {
-        match dash::parse_dash(data, requested_qn) {
+        match dash::parse_dash_with_caps(data, requested_qn, caps) {
             Ok(dash) => {
                 let accept = dash.accept_quality.clone();
                 let quality = dash.quality;
@@ -1508,5 +1523,48 @@ mod tests {
         p2.load_playurl(hevc_with_durl).unwrap();
         assert_eq!(p2.phase(), PHASE_READY);
         assert!(p2.snapshot_json().contains("\"media_type\":\"progressive\""));
+    }
+
+    #[test]
+    fn native_dash_mode_skips_sidx_and_applies_hevc_caps() {
+        let mut p = Player::new();
+        p.set_capabilities(
+            CodecCaps {
+                allow_hevc: true,
+                allow_av1: false,
+                max_height: 2160,
+                max_fps: 60,
+            },
+            true,
+        );
+        p.begin_load(120).unwrap();
+        let body = r#"{
+          "code":0,
+          "data":{
+            "quality":120,
+            "accept_quality":[120,80],
+            "timelength":120000,
+            "dash":{
+              "duration":120,
+              "video":[
+                {"id":120,"codecid":12,"codecs":"hvc1.1.6.L150.90","width":3840,"height":2160,"frameRate":"60.000","bandwidth":11000000,
+                 "base_url":"https://upos.example/hevc4k.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}},
+                {"id":80,"codecid":7,"codecs":"avc1.640032","width":1920,"height":1080,"frameRate":"30.000","bandwidth":3000000,
+                 "base_url":"https://upos.example/avc80.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}
+              ],
+              "audio":[{"id":30232,"codecs":"mp4a.40.2","bandwidth":93079,
+                "base_url":"https://upos.example/a.m4s","segment_base":{"initialization":"0-100","index_range":"101-200"}}]
+            }
+          }
+        }"#;
+        p.load_playurl(body).unwrap();
+        assert_eq!(p.phase(), PHASE_READY);
+        assert!(p.snapshot_json().contains("\"quality\":120"));
+
+        p.begin_switch(80).unwrap();
+        p.load_switch_playurl(body).unwrap();
+        assert_eq!(p.switch_state(), SWITCH_READY);
+        p.apply_switch().unwrap();
+        assert!(p.snapshot_json().contains("\"quality\":80"));
     }
 }
